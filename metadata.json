@@ -1,0 +1,6 @@
+{
+  "name": "Pelacak Sinyal Sekitar",
+  "description": "Proyek Android Native (Kotlin & Jetpack Compose Material 3) radar sinyal Wi-Fi & Bluetooth BLE 2D/3D oleh harissabtulibur.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

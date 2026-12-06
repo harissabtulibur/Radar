@@ -1,0 +1,76 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Debug APK
+        run: |
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          else
+            gradle wrapper --gradle-version 8.9
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Rename APK Artifact
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk pelacak-sinyal-sekitar-debug.apk
+
+      - name: Upload APK as GitHub Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pelacak-sinyal-sekitar-debug-apk
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            pelacak-sinyal-sekitar-debug.apk
+          retention-days: 30
+
+      - name: Create GitHub Release (on Tag or Main Push)
+        if: github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: "Pelacak Sinyal Sekitar (${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('Build #{0}', github.run_number) }})"
+          body: |
+            Build APK otomatis untuk **Pelacak Sinyal Sekitar** oleh **harissabtulibur**.
+            - File APK: `app-debug.apk`
+            - Target SDK: Android 14 (API 34), Min SDK: Android 8.0 (API 26)
+          files: |
+            app/build/outputs/apk/debug/app-debug.apk
+            pelacak-sinyal-sekitar-debug.apk
+          prerelease: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
