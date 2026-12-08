@@ -36,6 +36,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.pow
 
@@ -70,6 +72,14 @@ enum class MagnetometerAccuracy {
     TIDAK_TERSEDIA
 }
 
+data class SavedPointEdit(
+    val deviceId: String,
+    val customName: String? = null,
+    val bearingDegrees: Float,
+    val txPowerOffsetDbm: Float = 0f,
+    val manualDistanceMeters: Float? = null
+)
+
 data class ChannelUsageInfo(
     val band: String,
     val channelNumber: Int,
@@ -83,6 +93,7 @@ data class ChannelUsageInfo(
 data class TrackedSignalDevice(
     val id: String,
     val name: String,
+    val originalName: String,
     val macAddress: String,
     val type: SignalType,
     val vendor: String,
@@ -98,6 +109,9 @@ data class TrackedSignalDevice(
     val zone: DistanceZone,
     val trend: SignalTrend,
     val bearingDegrees: Float,
+    val isEditedPoint: Boolean,
+    val txPowerOffsetDbm: Float,
+    val manualDistanceMeters: Float?,
     val sampleCount: Int,
     val lastSeenMillis: Long
 )
@@ -132,9 +146,36 @@ data class PermissionStatusState(
         get() = canScanBle && canScanWifi
 }
 
+data class NetworkToolsUiState(
+    val targetHost: String = "8.8.8.8",
+    val pingCount: Int = 5,
+    val networkSummary: NetworkInterfaceSummary = NetworkInterfaceSummary(),
+    val isPinging: Boolean = false,
+    val pingLines: List<PingLineResult> = emptyList(),
+    val pingSent: Int = 0,
+    val pingReceived: Int = 0,
+    val pingMinMs: Float? = null,
+    val pingAvgMs: Float? = null,
+    val pingMaxMs: Float? = null,
+    val isTracing: Boolean = false,
+    val tracerouteHops: List<TracerouteHop> = emptyList(),
+    val isDnsLoading: Boolean = false,
+    val dnsResult: DnsLookupResult? = null,
+    val isPortScanning: Boolean = false,
+    val portResults: List<PortScanResult> = emptyList(),
+    val isLanScanning: Boolean = false,
+    val lanProgress: Float = 0f,
+    val lanHosts: List<LanHostResult> = emptyList()
+)
+
 data class RadarUiState(
     val isScanning: Boolean = false,
     val is3DMode: Boolean = false,
+    val isRadarExpanded: Boolean = false,
+    val radarZoom: Float = 1.0f,
+    val isEditPointMode: Boolean = false,
+    val editingLiveBearing: Float? = null,
+    val savedPointCount: Int = 0,
     val hasGyroscope: Boolean = false,
     val hasMagnetometer: Boolean = false,
     val magnetometerAccuracy: MagnetometerAccuracy = MagnetometerAccuracy.TIDAK_TERSEDIA,
@@ -146,7 +187,7 @@ data class RadarUiState(
     val txPowerDbm: Float = -59f,
     val pathLossExponent: Float = 2.2f,
     val movingAverageWindow: Int = 5,
-    val refreshRateHz: Int = 4,
+    val refreshRateHz: Int = 5,
     val selectedFilter: SignalFilter = SignalFilter.SEMUA,
     val devices: List<TrackedSignalDevice> = emptyList(),
     val wifiChannelSummaries: List<ChannelUsageInfo> = emptyList(),
@@ -193,6 +234,7 @@ private data class InternalDeviceRecord(
 class RadarViewModel(application: Application) : AndroidViewModel(application), SensorEventListener {
 
     private val appContext: Context = application.applicationContext
+    private val prefs = appContext.getSharedPreferences("pelacak_saved_points", Context.MODE_PRIVATE)
     private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
@@ -203,7 +245,12 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     private var wifiLoopJob: Job? = null
     private var realtimePublishJob: Job? = null
     private var cleanupLoopJob: Job? = null
+    private var pingJob: Job? = null
+    private var tracerouteJob: Job? = null
+    private var portScanJob: Job? = null
+    private var lanScanJob: Job? = null
     private var blePacketCounter: Long = 0L
+    private var lastPublishAtMillis: Long = 0L
 
     private val accelerometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val magnetometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
@@ -222,6 +269,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     private var lastGyroTimestamp = 0L
 
     private val deviceMap = LinkedHashMap<String, InternalDeviceRecord>()
+    private val savedPointEdits = LinkedHashMap<String, SavedPointEdit>()
 
     private val _uiState = MutableStateFlow(
         RadarUiState(
@@ -236,6 +284,9 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         )
     )
     val uiState: StateFlow<RadarUiState> = _uiState.asStateFlow()
+
+    private val _networkState = MutableStateFlow(NetworkToolsUiState())
+    val networkState: StateFlow<NetworkToolsUiState> = _networkState.asStateFlow()
 
     private val wifiScanReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -300,11 +351,152 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     }
 
     init {
+        loadSavedPointEdits()
         registerRadioStateReceiver()
         refreshSystemStatus()
         registerSensors()
         startCleanupLoop()
         startRealtimePublishLoop()
+        refreshNetworkSummary()
+    }
+
+    private fun loadSavedPointEdits() {
+        val rawJson = prefs.getString("points_json", null) ?: return
+        try {
+            val array = JSONArray(rawJson)
+            synchronized(savedPointEdits) {
+                savedPointEdits.clear()
+                for (i in 0 until array.length()) {
+                    val obj = array.optJSONObject(i) ?: continue
+                    val id = obj.optString("deviceId")
+                    if (id.isBlank()) continue
+                    val customName = obj.optString("customName").takeIf { it.isNotBlank() }
+                    val bearing = obj.optDouble("bearingDegrees", 0.0).toFloat()
+                    val offset = obj.optDouble("txPowerOffsetDbm", 0.0).toFloat()
+                    val manualDist = if (obj.has("manualDistanceMeters") && !obj.isNull("manualDistanceMeters")) {
+                        obj.optDouble("manualDistanceMeters").toFloat()
+                    } else {
+                        null
+                    }
+                    savedPointEdits[id] = SavedPointEdit(
+                        deviceId = id,
+                        customName = customName,
+                        bearingDegrees = ((bearing % 360f) + 360f) % 360f,
+                        txPowerOffsetDbm = offset.coerceIn(-15f, 15f),
+                        manualDistanceMeters = manualDist?.coerceIn(0.2f, 60.0f)
+                    )
+                }
+            }
+            _uiState.update { it.copy(savedPointCount = savedPointEdits.size) }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun persistSavedPointEdits() {
+        val array = JSONArray()
+        val count: Int
+        synchronized(savedPointEdits) {
+            count = savedPointEdits.size
+            savedPointEdits.values.forEach { edit ->
+                val obj = JSONObject().apply {
+                    put("deviceId", edit.deviceId)
+                    put("customName", edit.customName ?: "")
+                    put("bearingDegrees", edit.bearingDegrees.toDouble())
+                    put("txPowerOffsetDbm", edit.txPowerOffsetDbm.toDouble())
+                    if (edit.manualDistanceMeters != null) {
+                        put("manualDistanceMeters", edit.manualDistanceMeters.toDouble())
+                    } else {
+                        put("manualDistanceMeters", JSONObject.NULL)
+                    }
+                }
+                array.put(obj)
+            }
+        }
+        prefs.edit().putString("points_json", array.toString()).apply()
+        _uiState.update { it.copy(savedPointCount = count) }
+    }
+
+    fun setEditPointMode(enabled: Boolean) {
+        val currentSelected = _uiState.value.selectedDevice
+        _uiState.update {
+            it.copy(
+                isEditPointMode = enabled && currentSelected != null,
+                editingLiveBearing = if (enabled) currentSelected?.bearingDegrees else null
+            )
+        }
+    }
+
+    fun updateEditingLiveBearing(bearingDegrees: Float) {
+        val normalized = ((bearingDegrees % 360f) + 360f) % 360f
+        _uiState.update { it.copy(editingLiveBearing = normalized) }
+    }
+
+    fun commitLiveRadarDragEdit() {
+        val selected = _uiState.value.selectedDevice ?: return
+        val newBearing = _uiState.value.editingLiveBearing ?: selected.bearingDegrees
+        saveDevicePointEdit(
+            deviceId = selected.id,
+            customName = if (selected.isEditedPoint && selected.name != selected.originalName) selected.name else null,
+            bearingDegrees = newBearing,
+            txPowerOffsetDbm = selected.txPowerOffsetDbm,
+            manualDistanceMeters = selected.manualDistanceMeters
+        )
+        _uiState.update { it.copy(isEditPointMode = false, editingLiveBearing = null) }
+    }
+
+    fun cancelLiveRadarDragEdit() {
+        _uiState.update { it.copy(isEditPointMode = false, editingLiveBearing = null) }
+    }
+
+    fun saveDevicePointEdit(
+        deviceId: String,
+        customName: String?,
+        bearingDegrees: Float,
+        txPowerOffsetDbm: Float,
+        manualDistanceMeters: Float?
+    ) {
+        val normalizedBearing = ((bearingDegrees % 360f) + 360f) % 360f
+        val cleanedName = customName?.trim()?.takeIf { it.isNotBlank() }
+        synchronized(savedPointEdits) {
+            savedPointEdits[deviceId] = SavedPointEdit(
+                deviceId = deviceId,
+                customName = cleanedName,
+                bearingDegrees = normalizedBearing,
+                txPowerOffsetDbm = txPowerOffsetDbm.coerceIn(-15f, 15f),
+                manualDistanceMeters = manualDistanceMeters?.coerceIn(0.2f, 60.0f)
+            )
+        }
+        persistSavedPointEdits()
+        publishDeviceList()
+    }
+
+    fun resetDevicePointEdit(deviceId: String) {
+        synchronized(savedPointEdits) {
+            savedPointEdits.remove(deviceId)
+        }
+        persistSavedPointEdits()
+        _uiState.update { it.copy(isEditPointMode = false, editingLiveBearing = null) }
+        publishDeviceList()
+    }
+
+    fun setRadarZoom(zoom: Float) {
+        _uiState.update { it.copy(radarZoom = zoom.coerceIn(0.5f, 4.0f)) }
+    }
+
+    fun zoomInRadar() {
+        setRadarZoom(_uiState.value.radarZoom + 0.35f)
+    }
+
+    fun zoomOutRadar() {
+        setRadarZoom(_uiState.value.radarZoom - 0.35f)
+    }
+
+    fun resetRadarZoom() {
+        setRadarZoom(1.0f)
+    }
+
+    fun toggleRadarExpanded() {
+        _uiState.update { it.copy(isRadarExpanded = !it.isRadarExpanded) }
     }
 
     private fun getBluetoothAdapter(): BluetoothAdapter? {
@@ -557,7 +749,11 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     fun selectDevice(deviceId: String?) {
         _uiState.update { state ->
             val nextId = if (state.selectedDeviceId == deviceId) null else deviceId
-            state.copy(selectedDeviceId = nextId)
+            state.copy(
+                selectedDeviceId = nextId,
+                isEditPointMode = false,
+                editingLiveBearing = null
+            )
         }
     }
 
@@ -570,6 +766,184 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
             }
         }
         publishDeviceList()
+    }
+
+    // --- Networking Tools Controls ---
+
+    fun refreshNetworkSummary() {
+        viewModelScope.launch {
+            val summary = NetworkTools.getNetworkSummary(appContext)
+            _networkState.update { state ->
+                val defaultTarget = if (state.targetHost == "8.8.8.8" && summary.gatewayIp != "-") {
+                    state.targetHost
+                } else {
+                    state.targetHost
+                }
+                state.copy(networkSummary = summary, targetHost = defaultTarget)
+            }
+        }
+    }
+
+    fun updateNetworkTargetHost(host: String) {
+        _networkState.update { it.copy(targetHost = host) }
+    }
+
+    fun updatePingCount(count: Int) {
+        _networkState.update { it.copy(pingCount = count.coerceIn(1, 50)) }
+    }
+
+    fun startPing() {
+        val host = _networkState.value.targetHost.trim()
+        if (host.isBlank()) return
+        val count = _networkState.value.pingCount
+
+        pingJob?.cancel()
+        _networkState.update {
+            it.copy(
+                isPinging = true,
+                pingLines = emptyList(),
+                pingSent = 0,
+                pingReceived = 0,
+                pingMinMs = null,
+                pingAvgMs = null,
+                pingMaxMs = null
+            )
+        }
+
+        pingJob = viewModelScope.launch {
+            val times = mutableListOf<Float>()
+            var sent = 0
+            NetworkTools.runPing(host, count) { line ->
+                if (line.seq > 0) {
+                    sent = maxOf(sent, line.seq)
+                }
+                if (line.isSuccess && line.timeMs != null) {
+                    times.add(line.timeMs)
+                }
+                val minV = times.minOrNull()
+                val maxV = times.maxOrNull()
+                val avgV = if (times.isNotEmpty()) times.average().toFloat() else null
+                _networkState.update { st ->
+                    st.copy(
+                        pingLines = (st.pingLines + line).takeLast(80),
+                        pingSent = maxOf(sent, times.size),
+                        pingReceived = times.size,
+                        pingMinMs = minV,
+                        pingAvgMs = avgV,
+                        pingMaxMs = maxV
+                    )
+                }
+            }
+            _networkState.update { it.copy(isPinging = false) }
+        }
+    }
+
+    fun stopPing() {
+        pingJob?.cancel()
+        pingJob = null
+        _networkState.update { it.copy(isPinging = false) }
+    }
+
+    fun startTraceroute() {
+        val host = _networkState.value.targetHost.trim()
+        if (host.isBlank()) return
+
+        tracerouteJob?.cancel()
+        _networkState.update {
+            it.copy(
+                isTracing = true,
+                tracerouteHops = emptyList()
+            )
+        }
+
+        tracerouteJob = viewModelScope.launch {
+            NetworkTools.runTraceroute(host, maxHops = 24) { hop ->
+                _networkState.update { st ->
+                    st.copy(tracerouteHops = st.tracerouteHops + hop)
+                }
+            }
+            _networkState.update { it.copy(isTracing = false) }
+        }
+    }
+
+    fun stopTraceroute() {
+        tracerouteJob?.cancel()
+        tracerouteJob = null
+        _networkState.update { it.copy(isTracing = false) }
+    }
+
+    fun runDnsLookup() {
+        val host = _networkState.value.targetHost.trim()
+        if (host.isBlank()) return
+
+        _networkState.update { it.copy(isDnsLoading = true) }
+        viewModelScope.launch {
+            val result = NetworkTools.runDnsLookup(host)
+            _networkState.update { it.copy(isDnsLoading = false, dnsResult = result) }
+        }
+    }
+
+    fun startPortScan() {
+        val host = _networkState.value.targetHost.trim()
+        if (host.isBlank()) return
+
+        portScanJob?.cancel()
+        _networkState.update { it.copy(isPortScanning = true, portResults = emptyList()) }
+        portScanJob = viewModelScope.launch {
+            NetworkTools.runPortScan(host) { res ->
+                _networkState.update { st ->
+                    val nextList = (st.portResults + res).sortedWith(
+                        compareByDescending<PortScanResult> { it.isOpen }.thenBy { it.port }
+                    )
+                    st.copy(portResults = nextList)
+                }
+            }
+            _networkState.update { it.copy(isPortScanning = false) }
+        }
+    }
+
+    fun stopPortScan() {
+        portScanJob?.cancel()
+        portScanJob = null
+        _networkState.update { it.copy(isPortScanning = false) }
+    }
+
+    fun startLanScan() {
+        viewModelScope.launch {
+            val summary = NetworkTools.getNetworkSummary(appContext)
+            _networkState.update { it.copy(networkSummary = summary) }
+            val prefix = summary.subnetPrefix
+            if (prefix.isBlank()) return@launch
+
+            lanScanJob?.cancel()
+            _networkState.update {
+                it.copy(isLanScanning = true, lanProgress = 0f, lanHosts = emptyList())
+            }
+
+            lanScanJob = viewModelScope.launch {
+                NetworkTools.runLanScan(
+                    subnetPrefix = prefix,
+                    onHostFound = { found ->
+                        _networkState.update { st ->
+                            val updated = (st.lanHosts + found)
+                                .distinctBy { it.ipAddress }
+                                .sortedBy { it.ipAddress.substringAfterLast(".").toIntOrNull() ?: 999 }
+                            st.copy(lanHosts = updated)
+                        }
+                    },
+                    onProgress = { prog ->
+                        _networkState.update { it.copy(lanProgress = prog) }
+                    }
+                )
+                _networkState.update { it.copy(isLanScanning = false, lanProgress = 1f) }
+            }
+        }
+    }
+
+    fun stopLanScan() {
+        lanScanJob?.cancel()
+        lanScanJob = null
+        _networkState.update { it.copy(isLanScanning = false) }
     }
 
     private fun registerRadioStateReceiver() {
@@ -811,14 +1185,19 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         readWifiResults()
         wifiLoopJob?.cancel()
         wifiLoopJob = viewModelScope.launch {
+            var tick = 0
             while (isActive && _uiState.value.isScanning) {
-                try {
-                    @Suppress("DEPRECATION")
-                    manager.startScan()
-                } catch (_: SecurityException) {
-                } catch (_: Exception) {
+                if (tick % 5 == 0) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        manager.startScan()
+                    } catch (_: SecurityException) {
+                    } catch (_: Exception) {
+                    }
                 }
-                delay(10_000L)
+                readWifiResults()
+                tick++
+                delay(2_000L)
             }
         }
     }
@@ -982,7 +1361,8 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
             }
         }
 
-        if (isNewDevice) {
+        val intervalMs = _uiState.value.refreshIntervalMs
+        if (isNewDevice || (now - lastPublishAtMillis >= intervalMs)) {
             publishDeviceList()
         }
     }
@@ -1027,13 +1407,19 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     }
 
     private fun publishDeviceList() {
+        lastPublishAtMillis = System.currentTimeMillis()
         val stateSnapshot = _uiState.value
         val windowSize = stateSnapshot.movingAverageWindow
         val txPower = stateSnapshot.txPowerDbm
         val pathLoss = stateSnapshot.pathLossExponent
 
+        val editsSnapshot = synchronized(savedPointEdits) {
+            savedPointEdits.toMap()
+        }
+
         val mappedDevices = synchronized(deviceMap) {
             deviceMap.values.map { record ->
+                val edit = editsSnapshot[record.id]
                 val recentSamples = record.rssiHistory.takeLast(windowSize)
                 val avgRssi = if (recentSamples.isNotEmpty()) {
                     recentSamples.average().toFloat()
@@ -1043,17 +1429,20 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                 val currentRssi = record.rssiHistory.lastOrNull() ?: record.peakRssi
 
                 val trend = computeTrend(recentSamples)
-                val exponent = (txPower - avgRssi) / (10.0 * pathLoss)
-                val distance = 10.0.pow(exponent).toFloat().coerceIn(0.2f, 60.0f)
+                val effectiveTxPower = txPower + (edit?.txPowerOffsetDbm ?: 0f)
+                val exponent = (effectiveTxPower - avgRssi) / (10.0 * pathLoss)
+                val calculatedDistance = 10.0.pow(exponent).toFloat().coerceIn(0.2f, 60.0f)
+                val finalDistance = edit?.manualDistanceMeters ?: calculatedDistance
                 val zone = when {
-                    distance < 2.0f -> DistanceZone.SANGAT_DEKAT
-                    distance <= 5.0f -> DistanceZone.DEKAT
+                    finalDistance < 2.0f -> DistanceZone.SANGAT_DEKAT
+                    finalDistance <= 5.0f -> DistanceZone.DEKAT
                     else -> DistanceZone.JAUH
                 }
 
                 TrackedSignalDevice(
                     id = record.id,
-                    name = record.name,
+                    name = edit?.customName ?: record.name,
+                    originalName = record.name,
                     macAddress = record.macAddress,
                     type = record.type,
                     vendor = record.vendor,
@@ -1065,10 +1454,13 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                     currentRssi = currentRssi,
                     smoothedRssi = avgRssi,
                     peakRssi = record.peakRssi,
-                    estimatedDistanceMeters = distance,
+                    estimatedDistanceMeters = finalDistance,
                     zone = zone,
                     trend = trend,
-                    bearingDegrees = record.bearingDegrees,
+                    bearingDegrees = edit?.bearingDegrees ?: record.bearingDegrees,
+                    isEditedPoint = edit != null,
+                    txPowerOffsetDbm = edit?.txPowerOffsetDbm ?: 0f,
+                    manualDistanceMeters = edit?.manualDistanceMeters,
                     sampleCount = recentSamples.size,
                     lastSeenMillis = record.lastSeenMillis
                 )
@@ -1103,7 +1495,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
             it.copy(
                 devices = mappedDevices,
                 wifiChannelSummaries = wifiChannels,
-                lastPublishMillis = System.currentTimeMillis()
+                lastPublishMillis = lastPublishAtMillis
             )
         }
     }
@@ -1126,6 +1518,10 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         stopScanning()
         realtimePublishJob?.cancel()
         cleanupLoopJob?.cancel()
+        pingJob?.cancel()
+        tracerouteJob?.cancel()
+        portScanJob?.cancel()
+        lanScanJob?.cancel()
         sensorManager.unregisterListener(this)
         if (isRadioStateReceiverRegistered) {
             try {

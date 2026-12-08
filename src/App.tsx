@@ -10,6 +10,7 @@ const projectFiles = [
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/MainActivity.kt',
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/RadarViewModel.kt',
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/OuiLookup.kt',
+  'app/src/main/java/com/harissabtulibur/pelacaksinyal/NetworkTools.kt',
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/RadarScreen.kt',
   '.github/workflows/build-apk.yml',
 ];
@@ -33,16 +34,16 @@ export default function App() {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">
             <Smartphone className="w-5 h-5 text-emerald-400" />
-            <h2 className="font-semibold text-sm">Radar 2D & 3D 120Hz</h2>
+            <h2 className="font-semibold text-sm">Radar Fullscreen, Zoom & Edit Titik</h2>
             <p className="text-xs text-slate-400">
-              Tema gelap AMOLED dengan zona jarak Hijau (&lt;2m), Biru (2–5m), Kuning (&gt;5m), gyroscope & magnetometer.
+              Mode layar penuh 2D/3D, pinch zoom in/out radar, jarak real-time, serta geser, edit & simpan posisi titik secara permanen.
             </p>
           </div>
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">
             <ShieldCheck className="w-5 h-5 text-sky-400" />
-            <h2 className="font-semibold text-sm">Izin BT, Channel & Kalibrasi Live</h2>
+            <h2 className="font-semibold text-sm">Alat Jaringan, Channel & Izin BT</h2>
             <p className="text-xs text-slate-400">
-              Pengaturan refresh rate 1–20 Hz, moving average & jarak real-time, pemeriksa channel Wi-Fi/BLE, serta izin Bluetooth Scan/Connect & OUI offline.
+              Ping, Traceroute, DNS Lookup, Port Scanner, Scan LAN, pemeriksa channel Wi-Fi/BLE, refresh rate 1–20 Hz & izin Bluetooth.
             </p>
           </div>
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">

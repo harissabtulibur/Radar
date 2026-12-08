@@ -27,6 +27,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -52,27 +54,37 @@ import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeveloperMode
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.EditLocationAlt
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Explore
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SettingsBluetooth
 import androidx.compose.material.icons.rounded.SignalCellularAlt
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -88,7 +100,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -101,6 +114,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -117,6 +132,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -124,6 +140,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -131,6 +148,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.util.Locale
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.min
@@ -158,11 +176,14 @@ private data class ProjectedRadarDot(
 @Composable
 fun RadarScreen(viewModel: RadarViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val networkState by viewModel.networkState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showChannelSheet by remember { mutableStateOf(false) }
+    var showNetworkSheet by remember { mutableStateOf(false) }
+    var showEditPointDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -207,98 +228,161 @@ fun RadarScreen(viewModel: RadarViewModel) {
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            CompactTopBar(
-                isScanning = uiState.isScanning,
-                is3DMode = uiState.is3DMode && uiState.hasGyroscope,
-                hasGyroscope = uiState.hasGyroscope,
-                refreshRateHz = uiState.refreshRateHz,
-                onToggleScan = {
-                    if (!uiState.permissionState.canScanAny) {
-                        permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
-                    } else {
-                        viewModel.toggleScanning()
-                    }
+    // Fullscreen Edge-to-Edge Container
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .displayCutoutPadding()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        CompactTopBar(
+            isScanning = uiState.isScanning,
+            is3DMode = uiState.is3DMode && uiState.hasGyroscope,
+            hasGyroscope = uiState.hasGyroscope,
+            refreshRateHz = uiState.refreshRateHz,
+            onToggleScan = {
+                if (!uiState.permissionState.canScanAny) {
+                    permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
+                } else {
+                    viewModel.toggleScanning()
+                }
+            },
+            onToggle3D = { viewModel.toggle3DMode() },
+            onOpenNetworkTools = {
+                viewModel.refreshNetworkSummary()
+                showNetworkSheet = true
+            },
+            onOpenSettings = { showSettingsSheet = true },
+            onOpenAbout = { showAboutDialog = true }
+        )
+
+        if (uiState.permissionState.isBluetoothSupported && !uiState.permissionState.canScanBle) {
+            BluetoothActionBanner(
+                permissionState = uiState.permissionState,
+                onRequestBtPermission = {
+                    permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
                 },
-                onToggle3D = { viewModel.toggle3DMode() },
-                onOpenSettings = { showSettingsSheet = true },
-                onOpenAbout = { showAboutDialog = true }
+                onEnableBluetooth = requestEnableBluetooth
             )
         }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+
+        if (!uiState.permissionState.canScanWifi) {
+            PermissionWarningBanner(
+                permissionState = uiState.permissionState,
+                onResolveClick = { viewModel.openPermissionDialog() }
+            )
+        }
+
+        // Radar Interaktif 2D & 3D (Zoom In/Out + Edit Titik)
+        SignalRadarCard(
+            uiState = uiState,
+            onSelectDevice = { id -> viewModel.selectDevice(id) },
+            onLongPressDevice = { id ->
+                if (uiState.selectedDeviceId != id) {
+                    viewModel.selectDevice(id)
+                }
+                viewModel.setEditPointMode(true)
+            },
+            onManualDrag = { dx, dy ->
+                viewModel.adjustManualOrientation(deltaAzimuth = dx * 0.45f, deltaPitch = dy * 0.2f)
+            },
+            onPinchZoom = { zoomFactor ->
+                viewModel.setRadarZoom(uiState.radarZoom * zoomFactor)
+            },
+            onZoomIn = { viewModel.zoomInRadar() },
+            onZoomOut = { viewModel.zoomOutRadar() },
+            onResetZoom = { viewModel.resetRadarZoom() },
+            onToggleExpand = { viewModel.toggleRadarExpanded() },
+            onDragEditBearing = { bearingDeg ->
+                viewModel.updateEditingLiveBearing(bearingDeg)
+            },
+            onCommitDragEdit = { viewModel.commitLiveRadarDragEdit() },
+            onCancelDragEdit = { viewModel.cancelLiveRadarDragEdit() }
+        )
+
+        // Kartu Pelacak Target (Real-time jarak + tombol Edit Titik & Geser di Radar)
+        AnimatedVisibility(
+            visible = uiState.selectedDevice != null,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
         ) {
-            // Banner cepat khusus Bluetooth bila izin BT belum lengkap atau BT mati
-            if (uiState.permissionState.isBluetoothSupported && !uiState.permissionState.canScanBle) {
-                BluetoothActionBanner(
-                    permissionState = uiState.permissionState,
-                    onRequestBtPermission = {
-                        permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
-                    },
-                    onEnableBluetooth = requestEnableBluetooth
+            uiState.selectedDevice?.let { target ->
+                TargetTrackerCard(
+                    device = target,
+                    windowSize = uiState.movingAverageWindow,
+                    refreshRateHz = uiState.refreshRateHz,
+                    isEditPointMode = uiState.isEditPointMode,
+                    onResetPeak = { viewModel.resetSelectedPeakRssi() },
+                    onOpenEditDialog = { showEditPointDialog = true },
+                    onToggleDragEditMode = { viewModel.setEditPointMode(!uiState.isEditPointMode) },
+                    onClose = { viewModel.selectDevice(null) }
                 )
             }
-
-            // Peringatan cepat bila izin Wi-Fi / GPS belum aktif
-            if (!uiState.permissionState.canScanWifi) {
-                PermissionWarningBanner(
-                    permissionState = uiState.permissionState,
-                    onResolveClick = { viewModel.openPermissionDialog() }
-                )
-            }
-
-            // Radar Interaktif 2D & 3D
-            SignalRadarCard(
-                uiState = uiState,
-                onSelectDevice = { id -> viewModel.selectDevice(id) },
-                onManualDrag = { dx, dy ->
-                    viewModel.adjustManualOrientation(deltaAzimuth = dx * 0.45f, deltaPitch = dy * 0.2f)
-                }
-            )
-
-            // Kartu Pelacak Target (Muncul Saat Perangkat Dipilih)
-            AnimatedVisibility(
-                visible = uiState.selectedDevice != null,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically()
-            ) {
-                uiState.selectedDevice?.let { target ->
-                    TargetTrackerCard(
-                        device = target,
-                        windowSize = uiState.movingAverageWindow,
-                        refreshRateHz = uiState.refreshRateHz,
-                        onResetPeak = { viewModel.resetSelectedPeakRssi() },
-                        onClose = { viewModel.selectDevice(null) }
-                    )
-                }
-            }
-
-            // Filter Tab & Tombol Cek Channel
-            FilterTabRow(
-                selectedFilter = uiState.selectedFilter,
-                totalCount = uiState.devices.size,
-                wifiCount = uiState.devices.count { it.type == SignalType.WIFI },
-                bleCount = uiState.devices.count { it.type == SignalType.BLUETOOTH },
-                channelCount = uiState.wifiChannelSummaries.size,
-                onSelectFilter = { viewModel.selectFilter(it) },
-                onOpenChannelCheck = { showChannelSheet = true }
-            )
-
-            CompactDeviceList(
-                devices = uiState.filteredDevices,
-                selectedDeviceId = uiState.selectedDeviceId,
-                isScanning = uiState.isScanning,
-                onSelectDevice = { id -> viewModel.selectDevice(id) },
-                modifier = Modifier.weight(1f)
-            )
         }
+
+        FilterTabRow(
+            selectedFilter = uiState.selectedFilter,
+            totalCount = uiState.devices.size,
+            wifiCount = uiState.devices.count { it.type == SignalType.WIFI },
+            bleCount = uiState.devices.count { it.type == SignalType.BLUETOOTH },
+            channelCount = uiState.wifiChannelSummaries.size,
+            onSelectFilter = { viewModel.selectFilter(it) },
+            onOpenChannelCheck = { showChannelSheet = true },
+            onOpenNetworkTools = {
+                viewModel.refreshNetworkSummary()
+                showNetworkSheet = true
+            }
+        )
+
+        CompactDeviceList(
+            devices = uiState.filteredDevices,
+            selectedDeviceId = uiState.selectedDeviceId,
+            isScanning = uiState.isScanning,
+            onSelectDevice = { id -> viewModel.selectDevice(id) },
+            modifier = Modifier.weight(1f)
+        )
+    }
+
+    if (showEditPointDialog && uiState.selectedDevice != null) {
+        EditPointDialog(
+            device = uiState.selectedDevice!!,
+            onDismiss = { showEditPointDialog = false },
+            onSave = { customName, bearingDeg, txOffset, manualDist ->
+                viewModel.saveDevicePointEdit(
+                    deviceId = uiState.selectedDevice!!.id,
+                    customName = customName,
+                    bearingDegrees = bearingDeg,
+                    txPowerOffsetDbm = txOffset,
+                    manualDistanceMeters = manualDist
+                )
+                showEditPointDialog = false
+            },
+            onResetDefault = {
+                viewModel.resetDevicePointEdit(uiState.selectedDevice!!.id)
+                showEditPointDialog = false
+            }
+        )
+    }
+
+    if (showNetworkSheet) {
+        NetworkToolsSheet(
+            networkState = networkState,
+            onDismiss = { showNetworkSheet = false },
+            onRefreshSummary = { viewModel.refreshNetworkSummary() },
+            onTargetHostChange = { viewModel.updateNetworkTargetHost(it) },
+            onPingCountChange = { viewModel.updatePingCount(it) },
+            onStartPing = { viewModel.startPing() },
+            onStopPing = { viewModel.stopPing() },
+            onStartTraceroute = { viewModel.startTraceroute() },
+            onStopTraceroute = { viewModel.stopTraceroute() },
+            onRunDnsLookup = { viewModel.runDnsLookup() },
+            onStartPortScan = { viewModel.startPortScan() },
+            onStopPortScan = { viewModel.stopPortScan() },
+            onStartLanScan = { viewModel.startLanScan() },
+            onStopLanScan = { viewModel.stopLanScan() }
+        )
     }
 
     if (showSettingsSheet) {
@@ -379,149 +463,159 @@ private fun CompactTopBar(
     refreshRateHz: Int,
     onToggleScan: () -> Unit,
     onToggle3D: () -> Unit,
+    onOpenNetworkTools: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenAbout: () -> Unit
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.background,
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp, start = 14.dp, end = 10.dp, bottom = 4.dp)
+            .padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.weight(1f)
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ZoneBlue.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
             ) {
-                Box(
+                Icon(
+                    imageVector = Icons.Rounded.Radar,
+                    contentDescription = "Radar",
+                    tint = ZoneBlue,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            Column {
+                Text(
+                    text = "Pelacak Sinyal",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ZoneBlue.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onToggleScan)
+                        .padding(vertical = 1.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Radar,
-                        contentDescription = "Radar",
-                        tint = ZoneBlue,
-                        modifier = Modifier.size(22.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (isScanning) ZoneGreen else Color(0xFF64748B))
+                    )
+                    Text(
+                        text = if (isScanning) "Live • ${refreshRateHz}Hz" else "Jeda",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (isScanning) ZoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+            }
+        }
 
-                Column {
-                    Text(
-                        text = "Pelacak Sinyal Sekitar",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Surface(
+                onClick = onToggleScan,
+                shape = RoundedCornerShape(10.dp),
+                color = if (isScanning) ZoneGreen.copy(alpha = 0.16f) else CardElevatedBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (isScanning) ZoneGreen.copy(alpha = 0.5f) else CardBorder
+                )
+            ) {
+                Icon(
+                    imageVector = if (isScanning) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isScanning) "Jeda Pemindaian" else "Mulai Pemindaian",
+                    tint = if (isScanning) ZoneGreen else ZoneBlue,
+                    modifier = Modifier
+                        .padding(7.dp)
+                        .size(18.dp)
+                )
+            }
+
+            Surface(
+                onClick = onToggle3D,
+                shape = RoundedCornerShape(10.dp),
+                color = if (is3DMode) ZoneBlue.copy(alpha = 0.18f) else CardElevatedBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (is3DMode) ZoneBlue.copy(alpha = 0.6f) else CardBorder
+                )
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 7.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ViewInAr,
+                        contentDescription = "Mode 2D atau 3D",
+                        tint = if (is3DMode) ZoneBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(onClick = onToggleScan)
-                            .padding(vertical = 2.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (isScanning) ZoneGreen else Color(0xFF64748B))
-                        )
-                        Text(
-                            text = if (isScanning) {
-                                "Aktif • ${refreshRateHz} Hz"
-                            } else {
-                                "Jeda (Ketuk Mulai)"
-                            },
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = if (isScanning) ZoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = if (!hasGyroscope) "2D" else if (is3DMode) "3D" else "2D",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (is3DMode) ZoneBlue else MaterialTheme.colorScheme.onSurface
+                    )
                 }
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            Surface(
+                onClick = onOpenNetworkTools,
+                shape = RoundedCornerShape(10.dp),
+                color = CardElevatedBg,
+                border = BorderStroke(1.dp, ZoneGreen.copy(alpha = 0.45f))
             ) {
-                Surface(
-                    onClick = onToggleScan,
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isScanning) ZoneGreen.copy(alpha = 0.16f) else CardElevatedBg,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isScanning) ZoneGreen.copy(alpha = 0.5f) else CardBorder
-                    )
-                ) {
-                    Icon(
-                        imageVector = if (isScanning) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        contentDescription = if (isScanning) "Jeda Pemindaian" else "Mulai Pemindaian",
-                        tint = if (isScanning) ZoneGreen else ZoneBlue,
-                        modifier = Modifier
-                            .padding(7.dp)
-                            .size(19.dp)
-                    )
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Terminal,
+                    contentDescription = "Alat Jaringan (Ping & Traceroute)",
+                    tint = ZoneGreen,
+                    modifier = Modifier
+                        .padding(7.dp)
+                        .size(18.dp)
+                )
+            }
 
-                Surface(
-                    onClick = onToggle3D,
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (is3DMode) ZoneBlue.copy(alpha = 0.18f) else CardElevatedBg,
-                    border = BorderStroke(
-                        1.dp,
-                        if (is3DMode) ZoneBlue.copy(alpha = 0.6f) else CardBorder
-                    )
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ViewInAr,
-                            contentDescription = "Mode 2D atau 3D",
-                            tint = if (is3DMode) ZoneBlue else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = if (!hasGyroscope) "2D" else if (is3DMode) "3D" else "2D",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (is3DMode) ZoneBlue else MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                }
+            IconButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Tune,
+                    contentDescription = "Pengaturan",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
 
-                IconButton(
-                    onClick = onOpenSettings,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = "Pengaturan",
-                        tint = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenAbout,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Info,
-                        contentDescription = "Tentang Aplikasi",
-                        tint = ZoneBlue
-                    )
-                }
+            IconButton(
+                onClick = onOpenAbout,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = "Tentang Aplikasi",
+                    tint = ZoneBlue,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }
@@ -536,9 +630,9 @@ private fun BluetoothActionBanner(
     val needsPermission = !permissionState.hasBluetoothPermission
     val actionLabel = if (needsPermission) "Izinkan BT" else "Nyalakan BT"
     val reason = if (needsPermission) {
-        "Izin Bluetooth (Scan & Connect) diperlukan agar perangkat BLE dapat terdeteksi."
+        "Izin Bluetooth (Scan & Connect) diperlukan agar perangkat BLE terdeteksi."
     } else {
-        "Bluetooth sedang mati. Nyalakan Bluetooth untuk memindai sinyal BLE sekitar."
+        "Bluetooth mati. Nyalakan Bluetooth untuk memindai sinyal BLE sekitar."
     }
 
     Surface(
@@ -549,19 +643,19 @@ private fun BluetoothActionBanner(
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.BluetoothSearching,
                 contentDescription = null,
                 tint = ZoneBlue,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(18.dp)
             )
             Text(
                 text = reason,
-                fontSize = 11.5.sp,
+                fontSize = 11.sp,
                 color = Color(0xFFE0F2FE),
                 modifier = Modifier.weight(1f)
             )
@@ -574,7 +668,7 @@ private fun BluetoothActionBanner(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color(0xFF031525),
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
         }
@@ -592,7 +686,7 @@ private fun PermissionWarningBanner(
         !permissionState.isLocationServiceEnabled ->
             "Layanan Lokasi (GPS) mati. Android mewajibkan GPS aktif untuk scan Wi-Fi."
         !permissionState.isWifiEnabled ->
-            "Wi-Fi sedang mati. Aktifkan Wi-Fi untuk melihat router & channel Wi-Fi."
+            "Wi-Fi sedang mati. Aktifkan Wi-Fi untuk melihat router & channel."
         else -> "Persiapan izin Wi-Fi diperlukan."
     }
 
@@ -604,25 +698,25 @@ private fun PermissionWarningBanner(
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Warning,
                 contentDescription = null,
                 tint = AlertRed,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(17.dp)
             )
             Text(
                 text = reason,
-                fontSize = 11.5.sp,
+                fontSize = 11.sp,
                 color = Color(0xFFFEE2E2),
                 modifier = Modifier.weight(1f)
             )
             Text(
                 text = "Atur",
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 fontWeight = FontWeight.Bold,
                 color = AlertRed
             )
@@ -634,7 +728,16 @@ private fun PermissionWarningBanner(
 private fun SignalRadarCard(
     uiState: RadarUiState,
     onSelectDevice: (String) -> Unit,
-    onManualDrag: (Float, Float) -> Unit
+    onLongPressDevice: (String) -> Unit,
+    onManualDrag: (Float, Float) -> Unit,
+    onPinchZoom: (Float) -> Unit,
+    onZoomIn: () -> Unit,
+    onZoomOut: () -> Unit,
+    onResetZoom: () -> Unit,
+    onToggleExpand: () -> Unit,
+    onDragEditBearing: (Float) -> Unit,
+    onCommitDragEdit: () -> Unit,
+    onCancelDragEdit: () -> Unit
 ) {
     val active3D = uiState.is3DMode && uiState.hasGyroscope
     val animatedTiltFactor by animateFloatAsState(
@@ -646,6 +749,11 @@ private fun SignalRadarCard(
         targetValue = if (active3D) uiState.rollDegrees else 0f,
         animationSpec = spring(stiffness = 280f),
         label = "rollDeg"
+    )
+    val animatedZoom by animateFloatAsState(
+        targetValue = uiState.radarZoom,
+        animationSpec = spring(stiffness = 340f),
+        label = "radarZoom"
     )
 
     val sweepTransition = rememberInfiniteTransition(label = "radarSweep")
@@ -661,16 +769,22 @@ private fun SignalRadarCard(
 
     val textMeasurer = rememberTextMeasurer()
     val projectedDots = remember { mutableListOf<ProjectedRadarDot>() }
+    var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+
+    val radarHeight = if (uiState.isRadarExpanded) 355.dp else 225.dp
 
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = CardBg),
-        border = BorderStroke(1.dp, CardBorder),
+        border = BorderStroke(
+            1.dp,
+            if (uiState.isEditPointMode) ZoneYellow.copy(alpha = 0.75f) else CardBorder
+        ),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -679,67 +793,182 @@ private fun SignalRadarCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Icon(
                         imageVector = if (uiState.useAutoSensors) Icons.Rounded.Explore else Icons.Rounded.TouchApp,
                         contentDescription = null,
                         tint = ZoneBlue,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Text(
                         text = if (uiState.useAutoSensors) {
                             "Kompas ${uiState.azimuthDegrees.toInt()}°"
                         } else {
-                            "Geser Manual ${uiState.azimuthDegrees.toInt()}°"
+                            "Manual ${uiState.azimuthDegrees.toInt()}°"
                         },
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                Text(
-                    text = if (!uiState.hasGyroscope) {
-                        "Mode 2D • ${uiState.refreshRateHz}Hz"
-                    } else if (active3D) {
-                        "3D Gyro • ${uiState.refreshRateHz}Hz (${uiState.refreshIntervalMs}ms)"
-                    } else {
-                        "2D Datar • ${uiState.refreshRateHz}Hz (${uiState.refreshIntervalMs}ms)"
-                    },
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (!uiState.hasGyroscope) ZoneYellow else ZoneBlue
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "%s • %.1fx • %dHz",
+                            if (active3D) "3D" else "2D",
+                            uiState.radarZoom,
+                            uiState.refreshRateHz
+                        ),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ZoneBlue
+                    )
+                    Icon(
+                        imageVector = if (uiState.isRadarExpanded) {
+                            Icons.Rounded.FullscreenExit
+                        } else {
+                            Icons.Rounded.Fullscreen
+                        },
+                        contentDescription = "Perluas Radar",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable(onClick = onToggleExpand)
+                    )
+                }
+            }
+
+            // Mode Edit Titik Banner di atas Canvas
+            if (uiState.isEditPointMode && uiState.selectedDevice != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ZoneYellow.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, ZoneYellow.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Edit Titik: ${uiState.selectedDevice.name}",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ZoneYellow,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Seret jari di radar ke arah benar (${(uiState.editingLiveBearing ?: uiState.selectedDevice.bearingDegrees).toInt()}°)",
+                                fontSize = 10.5.sp,
+                                color = Color(0xFFFEF08A)
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Surface(
+                                onClick = onCancelDragEdit,
+                                shape = RoundedCornerShape(8.dp),
+                                color = CardElevatedBg
+                            ) {
+                                Text(
+                                    text = "Batal",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                )
+                            }
+                            Surface(
+                                onClick = onCommitDragEdit,
+                                shape = RoundedCornerShape(8.dp),
+                                color = ZoneGreen
+                            ) {
+                                Text(
+                                    text = "Simpan",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF03210E),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(228.dp)
+                    .height(radarHeight)
                     .clip(RoundedCornerShape(14.dp))
                     .background(
                         Brush.radialGradient(
                             colors = listOf(Color(0xFF0A162B), Color(0xFF050A16))
                         )
                     )
-                    .pointerInput(uiState.useAutoSensors) {
-                        if (!uiState.useAutoSensors) {
-                            detectDragGestures { change, dragAmount ->
+                    .onSizeChanged { canvasSize = it }
+                    .pointerInput(
+                        uiState.isEditPointMode,
+                        uiState.azimuthDegrees,
+                        animatedTiltFactor,
+                        animatedRoll,
+                        active3D
+                    ) {
+                        if (uiState.isEditPointMode) {
+                            detectDragGestures { change, _ ->
                                 change.consume()
-                                onManualDrag(dragAmount.x, dragAmount.y)
+                                val w = canvasSize.width.toFloat().coerceAtLeast(1f)
+                                val h = canvasSize.height.toFloat().coerceAtLeast(1f)
+                                val cx = w / 2f
+                                val cy = if (active3D) h * 0.56f else h * 0.5f
+                                val dx = change.position.x - cx
+                                val dy = (change.position.y - cy) / animatedTiltFactor.coerceAtLeast(0.3f)
+                                val rollRad = Math.toRadians((-animatedRoll).toDouble())
+                                val localX = (dx * cos(rollRad) - dy * sin(rollRad)).toFloat()
+                                val localY = (dx * sin(rollRad) + dy * cos(rollRad)).toFloat()
+                                val relDeg = Math.toDegrees(atan2(localY.toDouble(), localX.toDouble())).toFloat()
+                                val worldAngle = ((relDeg + uiState.azimuthDegrees + 90f) % 360f + 360f) % 360f
+                                onDragEditBearing(worldAngle)
+                            }
+                        }
+                    }
+                    .pointerInput(uiState.isEditPointMode, uiState.useAutoSensors) {
+                        if (!uiState.isEditPointMode) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                if (kotlin.math.abs(zoom - 1f) > 0.01f) {
+                                    onPinchZoom(zoom)
+                                } else if (!uiState.useAutoSensors) {
+                                    onManualDrag(pan.x, pan.y)
+                                }
                             }
                         }
                     }
                     .pointerInput(Unit) {
-                        detectTapGestures { tapOffset ->
-                            val hit = projectedDots.minByOrNull { dot ->
-                                hypot(dot.x - tapOffset.x, dot.y - tapOffset.y)
+                        detectTapGestures(
+                            onTap = { tapOffset ->
+                                val hit = projectedDots.minByOrNull { dot ->
+                                    hypot(dot.x - tapOffset.x, dot.y - tapOffset.y)
+                                }
+                                if (hit != null && hypot(hit.x - tapOffset.x, hit.y - tapOffset.y) <= 44f) {
+                                    onSelectDevice(hit.device.id)
+                                }
+                            },
+                            onLongPress = { tapOffset ->
+                                val hit = projectedDots.minByOrNull { dot ->
+                                    hypot(dot.x - tapOffset.x, dot.y - tapOffset.y)
+                                }
+                                if (hit != null && hypot(hit.x - tapOffset.x, hit.y - tapOffset.y) <= 48f) {
+                                    onLongPressDevice(hit.device.id)
+                                }
                             }
-                            if (hit != null && hypot(hit.x - tapOffset.x, hit.y - tapOffset.y) <= 44f) {
-                                onSelectDevice(hit.device.id)
-                            }
-                        }
+                        )
                     }
             ) {
                 Canvas(modifier = Modifier.fillMaxSize()) {
@@ -748,6 +977,7 @@ private fun SignalRadarCard(
                     val maxRadius = min(size.width, size.height) * 0.41f
                     val tiltScaleY = animatedTiltFactor
                     val rollRad = Math.toRadians(animatedRoll.toDouble())
+                    val effectiveMaxRangeMeters = (15.0f / animatedZoom).coerceIn(3.5f, 40.0f)
 
                     fun projectPoint(
                         worldAngleDeg: Float,
@@ -766,10 +996,14 @@ private fun SignalRadarCard(
                         return baseOffset to elevatedOffset
                     }
 
+                    val ring1Meters = 2.0f / animatedZoom
+                    val ring2Meters = 5.0f / animatedZoom
+                    val ring3Meters = effectiveMaxRangeMeters
+
                     val zones = listOf(
-                        Triple(1.0f, ZoneYellow, "5m+"),
-                        Triple(0.66f, ZoneBlue, "5m"),
-                        Triple(0.33f, ZoneGreen, "2m")
+                        Triple(1.0f, ZoneYellow, String.format(Locale.US, "%.1fm", ring3Meters)),
+                        Triple(0.66f, ZoneBlue, String.format(Locale.US, "%.1fm", ring2Meters)),
+                        Triple(0.33f, ZoneGreen, String.format(Locale.US, "%.1fm", ring1Meters))
                     )
 
                     zones.forEach { (factor, color, label) ->
@@ -884,14 +1118,23 @@ private fun SignalRadarCard(
 
                     projectedDots.clear()
                     uiState.filteredDevices.take(45).forEach { device ->
+                        val isSelected = device.id == uiState.selectedDeviceId
+                        val displayBearing = if (isSelected && uiState.isEditPointMode && uiState.editingLiveBearing != null) {
+                            uiState.editingLiveBearing
+                        } else {
+                            device.bearingDegrees
+                        }
+
+                        // Jarak ternormalisasi yang responsif terhadap Zoom In / Zoom Out
+                        val scaledDistMeters = device.estimatedDistanceMeters * animatedZoom
                         val normalizedDist = when {
-                            device.estimatedDistanceMeters < 2.0f ->
-                                (device.estimatedDistanceMeters / 2.0f) * 0.33f
-                            device.estimatedDistanceMeters <= 5.0f ->
-                                0.33f + ((device.estimatedDistanceMeters - 2.0f) / 3.0f) * 0.33f
+                            scaledDistMeters < 2.0f ->
+                                (scaledDistMeters / 2.0f) * 0.33f
+                            scaledDistMeters <= 5.0f ->
+                                0.33f + ((scaledDistMeters - 2.0f) / 3.0f) * 0.33f
                             else ->
-                                0.66f + ((device.estimatedDistanceMeters - 5.0f) / 25.0f).coerceIn(0f, 0.32f)
-                        }.coerceIn(0.08f, 0.98f)
+                                0.66f + ((scaledDistMeters - 5.0f) / 15.0f).coerceIn(0f, 0.33f)
+                        }.coerceIn(0.06f, 0.99f)
 
                         val elevation = if (active3D) {
                             ((1.0f - normalizedDist) * 44.dp.toPx() + 10.dp.toPx())
@@ -899,9 +1142,8 @@ private fun SignalRadarCard(
                             0f
                         }
 
-                        val (basePos, topPos) = projectPoint(device.bearingDegrees, normalizedDist, elevation)
+                        val (basePos, topPos) = projectPoint(displayBearing, normalizedDist, elevation)
                         val dotColor = zoneColor(device.zone)
-                        val isSelected = device.id == uiState.selectedDeviceId
                         val depthScale = if (active3D) {
                             (0.82f + ((topPos.y - (centerY - maxRadius)) / (maxRadius * 2f)) * 0.35f)
                                 .coerceIn(0.75f, 1.25f)
@@ -925,17 +1167,26 @@ private fun SignalRadarCard(
                             )
                         }
 
+                        if (device.isEditedPoint && !isSelected) {
+                            drawCircle(
+                                color = ZoneYellow.copy(alpha = 0.7f),
+                                radius = dotRadius + 2.dp.toPx(),
+                                center = topPos,
+                                style = Stroke(width = 1.2.dp.toPx())
+                            )
+                        }
+
                         if (isSelected) {
                             drawCircle(
-                                color = dotColor.copy(alpha = 0.28f),
-                                radius = dotRadius * 2.1f,
+                                color = if (uiState.isEditPointMode) ZoneYellow.copy(alpha = 0.35f) else dotColor.copy(alpha = 0.28f),
+                                radius = dotRadius * 2.2f,
                                 center = topPos
                             )
                             drawCircle(
-                                color = Color.White,
-                                radius = dotRadius + 2.dp.toPx(),
+                                color = if (uiState.isEditPointMode) ZoneYellow else Color.White,
+                                radius = dotRadius + 2.5.dp.toPx(),
                                 center = topPos,
-                                style = Stroke(width = 1.6.dp.toPx())
+                                style = Stroke(width = 1.8.dp.toPx())
                             )
                         }
 
@@ -957,6 +1208,60 @@ private fun SignalRadarCard(
                         )
                     }
                 }
+
+                // Kontrol Zoom In / Zoom Out / Reset di pojok kanan bawah Canvas
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Surface(
+                        onClick = onZoomIn,
+                        shape = RoundedCornerShape(8.dp),
+                        color = CardElevatedBg.copy(alpha = 0.9f),
+                        border = BorderStroke(1.dp, CardBorder)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ZoomIn,
+                            contentDescription = "Zoom In Radar",
+                            tint = ZoneBlue,
+                            modifier = Modifier
+                                .padding(5.dp)
+                                .size(18.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = onResetZoom,
+                        shape = RoundedCornerShape(8.dp),
+                        color = CardElevatedBg.copy(alpha = 0.9f),
+                        border = BorderStroke(1.dp, CardBorder)
+                    ) {
+                        Text(
+                            text = String.format(Locale.US, "%.1fx", uiState.radarZoom),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = onZoomOut,
+                        shape = RoundedCornerShape(8.dp),
+                        color = CardElevatedBg.copy(alpha = 0.9f),
+                        border = BorderStroke(1.dp, CardBorder)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ZoomOut,
+                            contentDescription = "Zoom Out Radar",
+                            tint = ZoneBlue,
+                            modifier = Modifier
+                                .padding(5.dp)
+                                .size(18.dp)
+                        )
+                    }
+                }
             }
 
             Row(
@@ -964,9 +1269,9 @@ private fun SignalRadarCard(
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ZoneLegendDot(color = ZoneGreen, label = "Sangat Dekat (< 2m)")
-                ZoneLegendDot(color = ZoneBlue, label = "Dekat (2m – 5m)")
-                ZoneLegendDot(color = ZoneYellow, label = "Jauh (> 5m)")
+                ZoneLegendDot(color = ZoneGreen, label = "Dekat (<2m)")
+                ZoneLegendDot(color = ZoneBlue, label = "Sedang (2–5m)")
+                ZoneLegendDot(color = ZoneYellow, label = "Jauh (>5m)")
             }
         }
     }
@@ -986,7 +1291,7 @@ private fun ZoneLegendDot(color: Color, label: String) {
         )
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 10.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
@@ -997,10 +1302,18 @@ private fun TargetTrackerCard(
     device: TrackedSignalDevice,
     windowSize: Int,
     refreshRateHz: Int,
+    isEditPointMode: Boolean,
     onResetPeak: () -> Unit,
+    onOpenEditDialog: () -> Unit,
+    onToggleDragEditMode: () -> Unit,
     onClose: () -> Unit
 ) {
     val accentColor = zoneColor(device.zone)
+    val animatedDistance by animateFloatAsState(
+        targetValue = device.estimatedDistanceMeters,
+        animationSpec = tween(durationMillis = (1000 / refreshRateHz.coerceIn(1, 20)).coerceIn(45, 300)),
+        label = "liveDistance"
+    )
     val trendText = when (device.trend) {
         SignalTrend.MENDEKAT -> "MENDEKAT"
         SignalTrend.MENJAUH -> "MENJAUH"
@@ -1025,8 +1338,8 @@ private fun TargetTrackerCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1042,34 +1355,61 @@ private fun TargetTrackerCard(
                             imageVector = if (device.type == SignalType.WIFI) Icons.Rounded.Wifi else Icons.Rounded.Bluetooth,
                             contentDescription = null,
                             tint = accentColor,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                         Text(
                             text = device.name,
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (device.isEditedPoint) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = ZoneYellow.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, ZoneYellow.copy(alpha = 0.5f))
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PushPin,
+                                        contentDescription = null,
+                                        tint = ZoneYellow,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    Text(
+                                        text = "Tersimpan",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ZoneYellow
+                                    )
+                                }
+                            }
+                        }
                     }
                     Text(
                         text = "${device.vendor} • $channelMeta",
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         color = if (device.isRandomizedMac) ZoneYellow else MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = device.macAddress,
-                        fontSize = 11.sp,
+                        text = "${device.macAddress} • Sudut ${device.bearingDegrees.toInt()}°",
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
                     )
                 }
 
                 IconButton(
                     onClick = onClose,
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(26.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -1089,19 +1429,23 @@ private fun TargetTrackerCard(
             ) {
                 Column {
                     Text(
-                        text = String.format(Locale.US, "%.2f m", device.estimatedDistanceMeters),
-                        fontSize = 24.sp,
+                        text = String.format(Locale.US, "%.2f m", animatedDistance),
+                        fontSize = 23.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = accentColor
                     )
                     Text(
-                        text = String.format(
-                            Locale.US,
-                            "Avg %.1f dBm (%d smp • %dHz)",
-                            device.smoothedRssi,
-                            windowSize,
-                            refreshRateHz
-                        ),
+                        text = if (device.manualDistanceMeters != null) {
+                            "Jarak Terkunci Manual"
+                        } else {
+                            String.format(
+                                Locale.US,
+                                "Avg %.1f dBm (%d smp • %dHz)",
+                                device.smoothedRssi,
+                                windowSize,
+                                refreshRateHz
+                            )
+                        },
                         fontSize = 10.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1114,10 +1458,10 @@ private fun TargetTrackerCard(
                 ) {
                     Text(
                         text = trendText,
-                        fontSize = 11.5.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = trendColor,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                     )
                 }
 
@@ -1128,7 +1472,7 @@ private fun TargetTrackerCard(
                     ) {
                         Text(
                             text = "Peak: ${device.peakRssi} dBm",
-                            fontSize = 12.5.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -1143,13 +1487,268 @@ private fun TargetTrackerCard(
                     }
                     Text(
                         text = "Mentah: ${device.currentRssi} dBm",
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
+
+            // Tombol Edit Titik & Geser Langsung di Radar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    onClick = onToggleDragEditMode,
+                    shape = RoundedCornerShape(9.dp),
+                    color = if (isEditPointMode) ZoneYellow.copy(alpha = 0.22f) else CardBg,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isEditPointMode) ZoneYellow else CardBorder
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 7.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EditLocationAlt,
+                            contentDescription = null,
+                            tint = if (isEditPointMode) ZoneYellow else ZoneBlue,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isEditPointMode) "Sedang Geser..." else "Geser Titik di Radar",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isEditPointMode) ZoneYellow else ZoneBlue
+                        )
+                    }
+                }
+
+                Surface(
+                    onClick = onOpenEditDialog,
+                    shape = RoundedCornerShape(9.dp),
+                    color = CardBg,
+                    border = BorderStroke(1.dp, ZoneGreen.copy(alpha = 0.5f)),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(vertical = 7.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = null,
+                            tint = ZoneGreen,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Edit & Simpan Titik",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ZoneGreen
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+@Composable
+private fun EditPointDialog(
+    device: TrackedSignalDevice,
+    onDismiss: () -> Unit,
+    onSave: (customName: String?, bearingDegrees: Float, txOffsetDbm: Float, manualDistanceMeters: Float?) -> Unit,
+    onResetDefault: () -> Unit
+) {
+    var nameText by remember { mutableStateOf(device.name) }
+    var bearingDeg by remember { mutableFloatStateOf(device.bearingDegrees) }
+    var txOffset by remember { mutableFloatStateOf(device.txPowerOffsetDbm) }
+    var useManualDist by remember { mutableStateOf(device.manualDistanceMeters != null) }
+    var manualDist by remember { mutableFloatStateOf(device.manualDistanceMeters ?: device.estimatedDistanceMeters) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardElevatedBg,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.EditLocationAlt,
+                contentDescription = null,
+                tint = ZoneYellow,
+                modifier = Modifier.size(28.dp)
+            )
+        },
+        title = {
+            Text(
+                text = "Edit & Simpan Titik Radar",
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "MAC: ${device.macAddress}",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it },
+                    label = { Text("Label / Nama Perangkat", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ZoneBlue,
+                        unfocusedBorderColor = CardBorder,
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text(
+                    text = "Arah Sudut di Radar: ${bearingDeg.toInt()}°",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ZoneBlue
+                )
+                Slider(
+                    value = bearingDeg,
+                    onValueChange = { bearingDeg = it },
+                    valueRange = 0f..359f,
+                    colors = SliderDefaults.colors(thumbColor = ZoneBlue, activeTrackColor = ZoneBlue)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf("U 0°" to 0f, "T 90°" to 90f, "S 180°" to 180f, "B 270°" to 270f).forEach { (lbl, deg) ->
+                        Surface(
+                            onClick = { bearingDeg = deg },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (kotlin.math.abs(bearingDeg - deg) < 10f) ZoneBlue.copy(alpha = 0.2f) else CardBg,
+                            border = BorderStroke(1.dp, CardBorder),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(vertical = 5.dp)
+                            ) {
+                                Text(lbl, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = CardBorder)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Kunci Jarak Manual", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            text = if (useManualDist) "Jarak tetap sesuai input Anda" else "Jarak otomatis real-time dari RSSI",
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = useManualDist,
+                        onCheckedChange = { useManualDist = it },
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ZoneYellow)
+                    )
+                }
+
+                if (useManualDist) {
+                    Text(
+                        text = String.format(Locale.US, "Jarak Terkunci: %.1f m", manualDist),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ZoneYellow
+                    )
+                    Slider(
+                        value = manualDist,
+                        onValueChange = { manualDist = it },
+                        valueRange = 0.3f..30.0f,
+                        colors = SliderDefaults.colors(thumbColor = ZoneYellow, activeTrackColor = ZoneYellow)
+                    )
+                } else {
+                    Text(
+                        text = String.format(Locale.US, "Koreksi Offset TxPower Titik: %+.1f dBm", txOffset),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Slider(
+                        value = txOffset,
+                        onValueChange = { txOffset = it },
+                        valueRange = -15f..15f,
+                        colors = SliderDefaults.colors(thumbColor = ZoneGreen, activeTrackColor = ZoneGreen)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Button(
+                    onClick = {
+                        val cleaned = if (nameText.trim() == device.originalName) null else nameText.trim()
+                        onSave(
+                            cleaned,
+                            bearingDeg,
+                            txOffset,
+                            if (useManualDist) manualDist else null
+                        )
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ZoneGreen),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Save,
+                        contentDescription = null,
+                        tint = Color(0xFF03210E),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Simpan Titik Permanen", color = Color(0xFF03210E), fontWeight = FontWeight.Bold)
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    if (device.isEditedPoint) {
+                        TextButton(onClick = onResetDefault) {
+                            Text("Reset Asli", color = AlertRed)
+                        }
+                    } else {
+                        Spacer(modifier = Modifier.width(1.dp))
+                    }
+                    TextButton(onClick = onDismiss) {
+                        Text("Batal", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -1160,7 +1759,8 @@ private fun FilterTabRow(
     bleCount: Int,
     channelCount: Int,
     onSelectFilter: (SignalFilter) -> Unit,
-    onOpenChannelCheck: () -> Unit
+    onOpenChannelCheck: () -> Unit,
+    onOpenNetworkTools: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -1224,7 +1824,7 @@ private fun FilterTabRow(
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Rounded.Router,
-                    contentDescription = "Cek Channel Wi-Fi dan Bluetooth",
+                    contentDescription = "Cek Channel",
                     modifier = Modifier.size(15.dp)
                 )
             },
@@ -1237,6 +1837,35 @@ private fun FilterTabRow(
                 enabled = true,
                 selected = false,
                 borderColor = ZoneGreen.copy(alpha = 0.45f)
+            )
+        )
+
+        FilterChip(
+            selected = false,
+            onClick = onOpenNetworkTools,
+            label = {
+                Text(
+                    text = "Ping & Net Tools",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Lan,
+                    contentDescription = "Alat Jaringan",
+                    modifier = Modifier.size(15.dp)
+                )
+            },
+            colors = FilterChipDefaults.filterChipColors(
+                containerColor = CardElevatedBg,
+                labelColor = ZoneYellow,
+                iconColor = ZoneYellow
+            ),
+            border = FilterChipDefaults.filterChipBorder(
+                enabled = true,
+                selected = false,
+                borderColor = ZoneYellow.copy(alpha = 0.45f)
             )
         )
     }
@@ -1283,8 +1912,8 @@ private fun CompactDeviceList(
     } else {
         LazyColumn(
             modifier = modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(bottom = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)
         ) {
             items(devices, key = { it.id }) { device ->
                 val isSelected = device.id == selectedDeviceId
@@ -1307,13 +1936,13 @@ private fun CompactDeviceList(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(34.dp)
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(zoneClr.copy(alpha = 0.14f)),
                             contentAlignment = Alignment.Center
@@ -1326,19 +1955,33 @@ private fun CompactDeviceList(
                                 },
                                 contentDescription = null,
                                 tint = zoneClr,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(19.dp)
                             )
                         }
 
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = device.name,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = device.name,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (device.isEditedPoint) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PushPin,
+                                        contentDescription = "Titik Tersimpan",
+                                        tint = ZoneYellow,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
                             Text(
                                 text = "${device.vendor} • ${device.bandLabel}$freqInfo",
                                 fontSize = 11.sp,
@@ -1354,18 +1997,672 @@ private fun CompactDeviceList(
 
                         Column(horizontalAlignment = Alignment.End) {
                             Text(
-                                text = String.format(Locale.US, "~%.1f m", device.estimatedDistanceMeters),
-                                fontSize = 14.sp,
+                                text = String.format(Locale.US, "%.2f m", device.estimatedDistanceMeters),
+                                fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = zoneClr
                             )
                             Text(
-                                text = String.format(Locale.US, "Avg %.0f dBm", device.smoothedRssi),
-                                fontSize = 11.sp,
+                                text = String.format(Locale.US, "%.0f dBm", device.smoothedRssi),
+                                fontSize = 10.5.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun NetworkToolsSheet(
+    networkState: NetworkToolsUiState,
+    onDismiss: () -> Unit,
+    onRefreshSummary: () -> Unit,
+    onTargetHostChange: (String) -> Unit,
+    onPingCountChange: (Int) -> Unit,
+    onStartPing: () -> Unit,
+    onStopPing: () -> Unit,
+    onStartTraceroute: () -> Unit,
+    onStopTraceroute: () -> Unit,
+    onRunDnsLookup: () -> Unit,
+    onStartPortScan: () -> Unit,
+    onStopPortScan: () -> Unit,
+    onStartLanScan: () -> Unit,
+    onStopLanScan: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val tabs = listOf("Info IP", "Ping", "Traceroute", "Port & DNS", "Scan LAN")
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF0A1120),
+        contentColor = MaterialTheme.colorScheme.onSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Alat Diagnostik Jaringan",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = "Ping, Traceroute, DNS, Port Scanner & LAN Discovery",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Tutup")
+                }
+            }
+
+            // Tab Navigasi Tools
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                tabs.forEachIndexed { index, title ->
+                    val active = selectedTab == index
+                    FilterChip(
+                        selected = active,
+                        onClick = { selectedTab = index },
+                        label = {
+                            Text(
+                                text = title,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = CardBg,
+                            selectedContainerColor = ZoneBlue.copy(alpha = 0.2f),
+                            labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            selectedLabelColor = ZoneBlue
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = active,
+                            borderColor = CardBorder,
+                            selectedBorderColor = ZoneBlue
+                        )
+                    )
+                }
+            }
+
+            // Input Target Host (untuk Ping, Traceroute, DNS & Port Scan)
+            if (selectedTab in 1..3) {
+                OutlinedTextField(
+                    value = networkState.targetHost,
+                    onValueChange = onTargetHostChange,
+                    label = { Text("Target Host / IP Address", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = ZoneBlue,
+                        unfocusedBorderColor = CardBorder,
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val quickTargets = buildList {
+                        if (networkState.networkSummary.gatewayIp != "-") {
+                            add("Gateway (${networkState.networkSummary.gatewayIp})" to networkState.networkSummary.gatewayIp)
+                        }
+                        add("8.8.8.8" to "8.8.8.8")
+                        add("1.1.1.1" to "1.1.1.1")
+                        add("google.com" to "google.com")
+                    }
+                    quickTargets.forEach { (label, value) ->
+                        Surface(
+                            onClick = { onTargetHostChange(value) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = CardElevatedBg,
+                            border = BorderStroke(1.dp, CardBorder)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                color = ZoneBlue,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(380.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (selectedTab) {
+                    0 -> NetworkInfoTabContent(
+                        summary = networkState.networkSummary,
+                        onRefresh = onRefreshSummary,
+                        onUseGateway = {
+                            if (networkState.networkSummary.gatewayIp != "-") {
+                                onTargetHostChange(networkState.networkSummary.gatewayIp)
+                                selectedTab = 1
+                            }
+                        }
+                    )
+                    1 -> PingTabContent(
+                        state = networkState,
+                        onPingCountChange = onPingCountChange,
+                        onStart = onStartPing,
+                        onStop = onStopPing
+                    )
+                    2 -> TracerouteTabContent(
+                        state = networkState,
+                        onStart = onStartTraceroute,
+                        onStop = onStopTraceroute
+                    )
+                    3 -> PortDnsTabContent(
+                        state = networkState,
+                        onRunDns = onRunDnsLookup,
+                        onStartPortScan = onStartPortScan,
+                        onStopPortScan = onStopPortScan
+                    )
+                    4 -> LanScanTabContent(
+                        state = networkState,
+                        onStart = onStartLanScan,
+                        onStop = onStopLanScan,
+                        onSelectHost = { ip ->
+                            onTargetHostChange(ip)
+                            selectedTab = 3
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NetworkInfoTabContent(
+    summary: NetworkInterfaceSummary,
+    onRefresh: () -> Unit,
+    onUseGateway: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = CardBg),
+        border = BorderStroke(1.dp, CardBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StatusRow("Koneksi Aktif", summary.transportLabel, ZoneGreen)
+            StatusRow("Interface", summary.interfaceName, ZoneBlue)
+            StatusRow("IP Lokal (IPv4)", summary.localIpv4, MaterialTheme.colorScheme.onSurface)
+            StatusRow("Gateway / Router", summary.gatewayIp, ZoneYellow)
+            StatusRow(
+                "DNS Server",
+                if (summary.dnsServers.isEmpty()) "-" else summary.dnsServers.joinToString(", "),
+                MaterialTheme.colorScheme.onSurface
+            )
+            if (summary.localIpv6 != "-") {
+                StatusRow("IPv6 Lokal", summary.localIpv6, MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (summary.wifiSsid != "-") {
+                HorizontalDivider(color = CardBorder)
+                StatusRow("SSID Wi-Fi", summary.wifiSsid, ZoneBlue)
+                summary.linkSpeedMbps?.let {
+                    StatusRow("Kecepatan Link", "$it Mbps", ZoneGreen)
+                }
+                summary.frequencyMhz?.let {
+                    StatusRow("Frekuensi Wi-Fi", "$it MHz", MaterialTheme.colorScheme.onSurface)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onRefresh,
+                    border = BorderStroke(1.dp, CardBorder),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Segarkan Info", fontSize = 12.sp)
+                }
+                if (summary.gatewayIp != "-") {
+                    Button(
+                        onClick = onUseGateway,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Ping Gateway", color = Color(0xFF031525), fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PingTabContent(
+    state: NetworkToolsUiState,
+    onPingCountChange: (Int) -> Unit,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        listOf(4, 10, 20).forEach { count ->
+            val active = state.pingCount == count
+            Surface(
+                onClick = { onPingCountChange(count) },
+                shape = RoundedCornerShape(8.dp),
+                color = if (active) ZoneBlue.copy(alpha = 0.2f) else CardBg,
+                border = BorderStroke(1.dp, if (active) ZoneBlue else CardBorder)
+            ) {
+                Text(
+                    text = "${count}x",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (active) ZoneBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        Button(
+            onClick = if (state.isPinging) onStop else onStart,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (state.isPinging) AlertRed else ZoneGreen
+            )
+        ) {
+            Text(
+                text = if (state.isPinging) "Stop Ping" else "Mulai Ping",
+                color = Color(0xFF031525),
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+            )
+        }
+    }
+
+    if (state.pingSent > 0 || state.pingLines.isNotEmpty()) {
+        val lossPct = if (state.pingSent > 0) {
+            (((state.pingSent - state.pingReceived).coerceAtLeast(0).toFloat() / state.pingSent) * 100f).toInt()
+        } else 0
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = CardElevatedBg,
+            border = BorderStroke(1.dp, CardBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text("Terkirim / Terima", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("${state.pingSent} / ${state.pingReceived} (Loss $lossPct%)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("Min / Avg / Max", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        text = if (state.pingAvgMs != null) {
+                            String.format(Locale.US, "%.1f / %.1f / %.1f ms", state.pingMinMs ?: 0f, state.pingAvgMs, state.pingMaxMs ?: 0f)
+                        } else {
+                            "- ms"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ZoneGreen
+                    )
+                }
+            }
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0xFF050A14),
+        border = BorderStroke(1.dp, CardBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (state.pingLines.isEmpty()) {
+                Text(
+                    text = "Tekan 'Mulai Ping' untuk menguji latensi ICMP/TCP ke target.",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                state.pingLines.forEach { line ->
+                    Text(
+                        text = line.rawLine,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (line.isSuccess) ZoneGreen else ZoneYellow
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TracerouteTabContent(
+    state: NetworkToolsUiState,
+    onStart: () -> Unit,
+    onStop: () -> Unit
+) {
+    Button(
+        onClick = if (state.isTracing) onStop else onStart,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (state.isTracing) AlertRed else ZoneBlue
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = if (state.isTracing) "Hentikan Traceroute" else "Jalankan Traceroute",
+            color = Color(0xFF031525),
+            fontWeight = FontWeight.Bold
+        )
+    }
+
+    if (state.isTracing) {
+        LinearProgressIndicator(
+            color = ZoneBlue,
+            trackColor = CardBg,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    if (state.tracerouteHops.isEmpty() && !state.isTracing) {
+        Text(
+            text = "Melacak setiap router hop dari perangkat Anda hingga host tujuan (TTL 1..24).",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        state.tracerouteHops.forEach { hop ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = CardBg,
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        hop.isDestination -> ZoneGreen.copy(alpha = 0.6f)
+                        hop.isTimedOut -> CardBorder
+                        else -> ZoneBlue.copy(alpha = 0.35f)
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (hop.isDestination) ZoneGreen.copy(alpha = 0.2f) else CardElevatedBg
+                    ) {
+                        Text(
+                            text = "#${hop.hopNumber}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (hop.isDestination) ZoneGreen else ZoneBlue,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = hop.ipAddress ?: "* * * (Timeout)",
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (hop.isTimedOut) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
+                        )
+                        if (!hop.hostname.isNullOrBlank()) {
+                            Text(
+                                text = hop.hostname,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Text(
+                        text = hop.rttMs?.let { String.format(Locale.US, "%.1f ms", it) } ?: "-",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (hop.isDestination) ZoneGreen else ZoneYellow
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PortDnsTabContent(
+    state: NetworkToolsUiState,
+    onRunDns: () -> Unit,
+    onStartPortScan: () -> Unit,
+    onStopPortScan: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Button(
+            onClick = onRunDns,
+            enabled = !state.isDnsLoading,
+            colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = if (state.isDnsLoading) "Resolving..." else "DNS Lookup",
+                color = Color(0xFF031525),
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+            )
+        }
+        Button(
+            onClick = if (state.isPortScanning) onStopPortScan else onStartPortScan,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (state.isPortScanning) AlertRed else ZoneGreen
+            ),
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = if (state.isPortScanning) "Stop Scan" else "Scan Port TCP",
+                color = Color(0xFF031525),
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp
+            )
+        }
+    }
+
+    state.dnsResult?.let { dns ->
+        Card(
+            shape = RoundedCornerShape(12.dp),
+            colors = CardDefaults.cardColors(containerColor = CardBg),
+            border = BorderStroke(1.dp, CardBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text("Hasil DNS (${dns.latencyMs} ms)", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = ZoneBlue)
+                if (dns.error != null) {
+                    Text(dns.error, fontSize = 11.5.sp, color = AlertRed)
+                } else {
+                    dns.canonicalHost?.let { StatusRow("Canonical", it, MaterialTheme.colorScheme.onSurface) }
+                    if (dns.ipv4List.isNotEmpty()) {
+                        StatusRow("IPv4 (A)", dns.ipv4List.joinToString("\n"), ZoneGreen)
+                    }
+                    if (dns.ipv6List.isNotEmpty()) {
+                        StatusRow("IPv6 (AAAA)", dns.ipv6List.take(2).joinToString("\n"), ZoneYellow)
+                    }
+                }
+            }
+        }
+    }
+
+    if (state.isPortScanning) {
+        LinearProgressIndicator(color = ZoneGreen, trackColor = CardBg, modifier = Modifier.fillMaxWidth())
+    }
+
+    if (state.portResults.isNotEmpty()) {
+        Text(
+            text = "Port Terbuka: ${state.portResults.count { it.isOpen }} / ${state.portResults.size} port dicek",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = ZoneGreen
+        )
+        state.portResults.forEach { p ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = CardBg,
+                border = BorderStroke(1.dp, if (p.isOpen) ZoneGreen.copy(alpha = 0.5f) else CardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Port ${p.port} (${p.serviceName})",
+                        fontSize = 12.sp,
+                        fontWeight = if (p.isOpen) FontWeight.Bold else FontWeight.Normal,
+                        color = if (p.isOpen) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (p.isOpen) "TERBUKA (${p.latencyMs}ms)" else "Tutup",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (p.isOpen) ZoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LanScanTabContent(
+    state: NetworkToolsUiState,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onSelectHost: (String) -> Unit
+) {
+    val prefix = state.networkSummary.subnetPrefix
+    Button(
+        onClick = if (state.isLanScanning) onStop else onStart,
+        enabled = prefix.isNotBlank(),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (state.isLanScanning) AlertRed else ZoneGreen
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = if (state.isLanScanning) {
+                "Hentikan Scan LAN (${(state.lanProgress * 100).toInt()}%)"
+            } else if (prefix.isNotBlank()) {
+                "Pindai Perangkat LAN ($prefix.1–254)"
+            } else {
+                "Sambungkan ke Wi-Fi untuk Scan LAN"
+            },
+            color = Color(0xFF031525),
+            fontWeight = FontWeight.Bold,
+            fontSize = 12.sp
+        )
+    }
+
+    if (state.isLanScanning) {
+        LinearProgressIndicator(
+            progress = { state.lanProgress },
+            color = ZoneGreen,
+            trackColor = CardBg,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    if (state.lanHosts.isEmpty() && !state.isLanScanning) {
+        Text(
+            text = "Menemukan IP aktif, MAC address, dan vendor di jaringan Wi-Fi lokal Anda. Ketuk hasil host untuk cek Port/Ping.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        state.lanHosts.forEach { host ->
+            Surface(
+                onClick = { onSelectHost(host.ipAddress) },
+                shape = RoundedCornerShape(10.dp),
+                color = CardBg,
+                border = BorderStroke(1.dp, CardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = host.ipAddress,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            color = ZoneBlue
+                        )
+                        Text(
+                            text = listOfNotNull(host.vendor, host.macAddress, host.hostname).joinToString(" • "),
+                            fontSize = 10.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = "${host.rttMs} ms",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = ZoneGreen
+                    )
                 }
             }
         }
@@ -1426,7 +2723,6 @@ private fun CollapsibleSettingsSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // Bagian 1 — Kalibrasi Real-Time: Refresh Rate, Moving Avg & Jarak
             CollapsibleSectionCard(
                 title = "1. Refresh Rate, Moving Avg & Jarak Real-Time",
                 subtitle = "${uiState.refreshRateHz} Hz (${uiState.refreshIntervalMs}ms) • Avg ${uiState.movingAverageWindow} • Tx ${uiState.txPowerDbm.toInt()} dBm",
@@ -1434,7 +2730,6 @@ private fun CollapsibleSettingsSheet(
                 expanded = expandCalibration,
                 onToggle = { expandCalibration = !expandCalibration }
             ) {
-                // Live Monitor Real-Time langsung di dalam pengaturan
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = CardElevatedBg,
@@ -1527,7 +2822,7 @@ private fun CollapsibleSettingsSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(1, 4, 10, 20).forEach { presetHz ->
+                    listOf(1, 5, 10, 20).forEach { presetHz ->
                         val active = uiState.refreshRateHz == presetHz
                         Surface(
                             onClick = { onRefreshRateChange(presetHz) },
@@ -1603,7 +2898,6 @@ private fun CollapsibleSettingsSheet(
                 }
             }
 
-            // Bagian 2 — Izin Bluetooth, Sistem & Pintasan Setelan
             CollapsibleSectionCard(
                 title = "2. Izin Bluetooth, Wi-Fi & Pintasan Setelan",
                 subtitle = if (uiState.permissionState.isReadyForFullScan) {
@@ -1733,7 +3027,6 @@ private fun CollapsibleSettingsSheet(
                 )
             }
 
-            // Bagian 3 — Sensor Kompas, Magnetometer & Gyroscope
             CollapsibleSectionCard(
                 title = "3. Sensor Kompas, Magnetometer & Gyroscope",
                 subtitle = if (uiState.useAutoSensors) "Mode Otomatis Aktif" else "Mode Geser Manual",
@@ -1829,10 +3122,9 @@ private fun CollapsibleSettingsSheet(
                 )
             }
 
-            // Bagian 4 — Tentang Aplikasi
             CollapsibleSectionCard(
                 title = "4. Tentang Aplikasi",
-                subtitle = "Versi ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • harissabtulibur",
+                subtitle = "Versi ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • ${uiState.savedPointCount} titik tersimpan",
                 icon = Icons.Rounded.Info,
                 expanded = expandAbout,
                 onToggle = { expandAbout = !expandAbout }
@@ -1843,9 +3135,10 @@ private fun CollapsibleSettingsSheet(
                     value = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                     valueColor = MaterialTheme.colorScheme.onSurface
                 )
+                StatusRow(label = "Titik Tersimpan", value = "${uiState.savedPointCount} perangkat", valueColor = ZoneYellow)
                 StatusRow(label = "Author", value = "harissabtulibur", valueColor = ZoneGreen)
                 Text(
-                    text = "Radar sinyal Wi-Fi & Bluetooth Low Energy (BLE) real-time dengan pengaturan refresh rate, moving average, kalibrasi jarak, pemeriksa channel Wi-Fi/BLE, serta deteksi vendor & MAC Acak.",
+                    text = "Radar sinyal Wi-Fi & BLE fullscreen 2D/3D dengan zoom, edit & simpan posisi titik, refresh rate real-time, pemeriksa channel, serta alat diagnostik jaringan (Ping, Traceroute, DNS, Port Scan, LAN Discovery).",
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1919,7 +3212,6 @@ private fun ChannelAnalyzerSheet(
                 }
             }
 
-            // Bagian Bluetooth LE Channel & Izin
             Card(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = CardBg),
@@ -2029,7 +3321,6 @@ private fun ChannelAnalyzerSheet(
                 }
             }
 
-            // Bagian Channel Wi-Fi
             Card(
                 shape = RoundedCornerShape(14.dp),
                 colors = CardDefaults.cardColors(containerColor = CardBg),
@@ -2468,7 +3759,7 @@ private fun AboutAppDialog(onDismiss: () -> Unit) {
                 }
 
                 Text(
-                    text = "Aplikasi radar sinyal Wi-Fi & Bluetooth Low Energy (BLE) dengan tampilan 2D/3D interaktif menggunakan sensor gyroscope dan magnetometer. Dilengkapi pengaturan refresh rate real-time, estimasi jarak Moving Average RSSI, pemeriksa channel Wi-Fi/BLE, Peak RSSI, serta deteksi vendor & MAC Acak.",
+                    text = "Radar sinyal Wi-Fi & BLE fullscreen 2D/3D dengan zoom in/out, edit & simpan posisi titik radar, jarak real-time Moving Average RSSI, pemeriksa channel, serta alat diagnostik jaringan (Ping, Traceroute, DNS, Port Scan & LAN Discovery).",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
