@@ -36,6 +36,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -168,6 +173,101 @@ data class NetworkToolsUiState(
     val lanHosts: List<LanHostResult> = emptyList()
 )
 
+enum class AppRadarTab {
+    RF_RADAR,
+    WIFI_DEVICE_RADAR
+}
+
+enum class DeviceScanMode {
+    BASIC_SCAN,
+    ROUTER_LOGIN
+}
+
+enum class DeviceRadarPositionMode {
+    LOGICAL_POSITION,
+    SIGNAL_PROXIMITY
+}
+
+enum class DeviceReachabilityStatus {
+    RESPONSIVE,
+    NO_RESPONSE,
+    OFFLINE
+}
+
+enum class DeviceCategory(val label: String) {
+    ROUTER_GATEWAY("Gateway / Router"),
+    WIRED_LAN("LAN Kabel"),
+    WIFI_CLIENT("Klien Wi-Fi"),
+    OTHER_NETWORK("Jaringan Lokal")
+}
+
+enum class SignalProximityLevel(val label: String, val ringFactor: Float) {
+    SANGAT_KUAT("Sangat Kuat", 0.22f),
+    KUAT("Kuat", 0.40f),
+    SEDANG("Sedang", 0.58f),
+    LEMAH("Lemah", 0.76f),
+    SANGAT_LEMAH("Sangat Lemah", 0.92f),
+    TANPA_RSSI("Tanpa Data RSSI", 0.86f)
+}
+
+data class TrackedNetworkDevice(
+    val id: String,
+    val displayName: String,
+    val ipAddress: String,
+    val macAddress: String?,
+    val hostname: String?,
+    val vendor: String,
+    val category: DeviceCategory,
+    val connectionMedium: String,
+    val bandLabel: String?,
+    val rssiDbm: Int?,
+    val proximityLevel: SignalProximityLevel,
+    val status: DeviceReachabilityStatus,
+    val isNewDevice: Boolean,
+    val isLocalHost: Boolean,
+    val rttMs: Long?,
+    val sourceLabel: String,
+    val logicalAngleDeg: Float,
+    val proximityAngleDeg: Float,
+    val firstSeenMillis: Long,
+    val lastSeenMillis: Long
+)
+
+data class DeviceRadarUiState(
+    val activeTab: AppRadarTab = AppRadarTab.RF_RADAR,
+    val scanMode: DeviceScanMode = DeviceScanMode.BASIC_SCAN,
+    val positionMode: DeviceRadarPositionMode = DeviceRadarPositionMode.LOGICAL_POSITION,
+    val isDeviceScanning: Boolean = false,
+    val scanProgress: Float = 0f,
+    val deviceRadarZoom: Float = 1.0f,
+    val statusMessage: String = "Siap memindai jaringan lokal (Wi-Fi atau USB-C Ethernet)",
+    val lastScanMillis: Long = 0L,
+    val devices: List<TrackedNetworkDevice> = emptyList(),
+    val selectedNetworkDeviceId: String? = null,
+    val proximityCalibrationDbm: Int = 0,
+    val routerConfig: RouterConfig = RouterConfig(),
+    val saveRouterPassword: Boolean = true,
+    val hasSavedEncryptedPassword: Boolean = false,
+    val routerConnectionStatus: RouterConnectionStatus = RouterConnectionStatus.DISCONNECTED,
+    val routerStatusMessage: String = "Belum terhubung ke halaman administrasi router",
+    val routerModelDetected: String? = null
+) {
+    val selectedNetworkDevice: TrackedNetworkDevice?
+        get() = devices.firstOrNull { it.id == selectedNetworkDeviceId }
+
+    val responsiveCount: Int
+        get() = devices.count { it.status == DeviceReachabilityStatus.RESPONSIVE }
+
+    val noResponseCount: Int
+        get() = devices.count { it.status == DeviceReachabilityStatus.NO_RESPONSE }
+
+    val offlineCount: Int
+        get() = devices.count { it.status == DeviceReachabilityStatus.OFFLINE }
+
+    val newDeviceCount: Int
+        get() = devices.count { it.isNewDevice }
+}
+
 data class RadarUiState(
     val isScanning: Boolean = false,
     val is3DMode: Boolean = false,
@@ -249,8 +349,13 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     private var tracerouteJob: Job? = null
     private var portScanJob: Job? = null
     private var lanScanJob: Job? = null
+    private var deviceRadarJob: Job? = null
     private var blePacketCounter: Long = 0L
     private var lastPublishAtMillis: Long = 0L
+
+    private val credentialStore = SecureCredentialStore(appContext)
+    private val networkDeviceMap = LinkedHashMap<String, TrackedNetworkDevice>()
+    private var hasCompletedInitialDeviceScan = false
 
     private val accelerometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val magnetometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
@@ -287,6 +392,9 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
 
     private val _networkState = MutableStateFlow(NetworkToolsUiState())
     val networkState: StateFlow<NetworkToolsUiState> = _networkState.asStateFlow()
+
+    private val _deviceRadarState = MutableStateFlow(DeviceRadarUiState())
+    val deviceRadarState: StateFlow<DeviceRadarUiState> = _deviceRadarState.asStateFlow()
 
     private val wifiScanReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -352,6 +460,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
 
     init {
         loadSavedPointEdits()
+        loadSavedRouterConfig()
         registerRadioStateReceiver()
         refreshSystemStatus()
         registerSensors()
@@ -781,7 +890,645 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                 }
                 state.copy(networkSummary = summary, targetHost = defaultTarget)
             }
+            _deviceRadarState.update { dState ->
+                val updatedIp = if (dState.routerConfig.routerIp.isBlank() ||
+                    (dState.routerConfig.routerIp == "192.168.1.1" && summary.gatewayIp != "-")
+                ) {
+                    summary.gatewayIp
+                } else {
+                    dState.routerConfig.routerIp
+                }
+                dState.copy(routerConfig = dState.routerConfig.copy(routerIp = updatedIp))
+            }
         }
+    }
+
+    // --- Wi-Fi Device Radar Controls (Mode A Basic Scan & Mode B Router Login) ---
+
+    private fun loadSavedRouterConfig() {
+        val profile = credentialStore.loadRouterProfile()
+        val decryptedPw = if (profile.hasEncryptedPassword) {
+            credentialStore.decryptSavedPassword().orEmpty()
+        } else {
+            ""
+        }
+        _deviceRadarState.update { state ->
+            state.copy(
+                routerConfig = RouterConfig(
+                    routerIp = profile.routerIp.ifBlank { "192.168.1.1" },
+                    username = profile.username,
+                    password = decryptedPw,
+                    brand = profile.brand,
+                    modelName = profile.modelName,
+                    useHttps = profile.useHttps,
+                    port = profile.port
+                ),
+                hasSavedEncryptedPassword = profile.hasEncryptedPassword
+            )
+        }
+    }
+
+    fun setAppRadarTab(tab: AppRadarTab) {
+        _deviceRadarState.update { it.copy(activeTab = tab) }
+        if (tab == AppRadarTab.WIFI_DEVICE_RADAR) {
+            refreshNetworkSummary()
+        }
+    }
+
+    fun setDeviceScanMode(mode: DeviceScanMode) {
+        _deviceRadarState.update { it.copy(scanMode = mode) }
+    }
+
+    fun setDeviceRadarPositionMode(mode: DeviceRadarPositionMode) {
+        _deviceRadarState.update { it.copy(positionMode = mode) }
+    }
+
+    fun setDeviceRadarZoom(zoom: Float) {
+        _deviceRadarState.update { it.copy(deviceRadarZoom = zoom.coerceIn(0.6f, 3.0f)) }
+    }
+
+    fun zoomInDeviceRadar() {
+        setDeviceRadarZoom(_deviceRadarState.value.deviceRadarZoom + 0.25f)
+    }
+
+    fun zoomOutDeviceRadar() {
+        setDeviceRadarZoom(_deviceRadarState.value.deviceRadarZoom - 0.25f)
+    }
+
+    fun resetDeviceRadarZoom() {
+        setDeviceRadarZoom(1.0f)
+    }
+
+    fun selectNetworkDevice(deviceId: String?) {
+        _deviceRadarState.update { state ->
+            val nextId = if (state.selectedNetworkDeviceId == deviceId) null else deviceId
+            state.copy(selectedNetworkDeviceId = nextId)
+        }
+    }
+
+    fun updateProximityCalibrationDbm(offsetDbm: Int) {
+        val clamped = offsetDbm.coerceIn(-20, 20)
+        synchronized(networkDeviceMap) {
+            networkDeviceMap.entries.forEach { (key, dev) ->
+                networkDeviceMap[key] = dev.copy(
+                    proximityLevel = classifySignalProximity(dev.rssiDbm, clamped)
+                )
+            }
+        }
+        _deviceRadarState.update { it.copy(proximityCalibrationDbm = clamped) }
+        publishNetworkDeviceList()
+    }
+
+    fun clearNewDeviceMarkers() {
+        synchronized(networkDeviceMap) {
+            networkDeviceMap.entries.forEach { (key, dev) ->
+                if (dev.isNewDevice) {
+                    networkDeviceMap[key] = dev.copy(isNewDevice = false)
+                }
+            }
+        }
+        publishNetworkDeviceList()
+    }
+
+    fun clearDiscoveredNetworkDevices() {
+        synchronized(networkDeviceMap) {
+            networkDeviceMap.clear()
+        }
+        hasCompletedInitialDeviceScan = false
+        _deviceRadarState.update {
+            it.copy(
+                devices = emptyList(),
+                selectedNetworkDeviceId = null,
+                statusMessage = "Daftar perangkat jaringan dibersihkan."
+            )
+        }
+    }
+
+    fun startBasicDeviceScan() {
+        deviceRadarJob?.cancel()
+        deviceRadarJob = viewModelScope.launch {
+            val summary = NetworkTools.getNetworkSummary(appContext)
+            _networkState.update { it.copy(networkSummary = summary) }
+
+            val prefix = summary.subnetPrefix
+            if (prefix.isBlank() || (!summary.isWifiConnected && !summary.isEthernetConnected)) {
+                _deviceRadarState.update {
+                    it.copy(
+                        isDeviceScanning = false,
+                        statusMessage = "Hubungkan HP ke Wi-Fi atau Adapter Ethernet USB-C untuk memindai LAN."
+                    )
+                }
+                return@launch
+            }
+
+            _deviceRadarState.update {
+                it.copy(
+                    scanMode = DeviceScanMode.BASIC_SCAN,
+                    isDeviceScanning = true,
+                    scanProgress = 0.02f,
+                    statusMessage = "Memindai ${summary.transportLabel} ($prefix.0/${summary.prefixLength})..."
+                )
+            }
+
+            val nowStart = System.currentTimeMillis()
+            val respondedKeysThisRun = HashSet<String>()
+            val existingKeysSnapshot = synchronized(networkDeviceMap) { networkDeviceMap.keys.toSet() }
+
+            // 1. Catat Gateway/Router utama jika ada
+            if (summary.gatewayIp != "-") {
+                val gwProbe = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    NetworkTools.probeHostReachability(summary.gatewayIp)
+                }
+                val neighbors = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    NetworkTools.readNeighborTable()
+                }
+                val gwMac = neighbors[summary.gatewayIp]
+                val gwKey = gwMac ?: summary.gatewayIp
+                respondedKeysThisRun.add(gwKey)
+                upsertNetworkDevice(
+                    key = gwKey,
+                    ip = summary.gatewayIp,
+                    mac = gwMac,
+                    hostname = "Router / Gateway (${summary.gatewayIp})",
+                    category = DeviceCategory.ROUTER_GATEWAY,
+                    medium = "Gateway (${summary.transportLabel})",
+                    bandLabel = null,
+                    rssiDbm = null,
+                    status = if (gwProbe.first) DeviceReachabilityStatus.RESPONSIVE else DeviceReachabilityStatus.NO_RESPONSE,
+                    isLocalHost = false,
+                    rttMs = if (gwProbe.first) gwProbe.second else null,
+                    sourceLabel = "Gateway Aktif",
+                    markNewIfAbsentIn = if (hasCompletedInitialDeviceScan) existingKeysSnapshot else null
+                )
+                publishNetworkDeviceList()
+            }
+
+            // 2. Catat perangkat ini (HP lokal)
+            if (summary.localIpv4 != "-") {
+                val localKey = "LOCAL_${summary.localIpv4}"
+                respondedKeysThisRun.add(localKey)
+                upsertNetworkDevice(
+                    key = localKey,
+                    ip = summary.localIpv4,
+                    mac = null,
+                    hostname = "Perangkat Ini (${Build.MODEL})",
+                    category = if (summary.isEthernetConnected) DeviceCategory.WIRED_LAN else DeviceCategory.WIFI_CLIENT,
+                    medium = summary.transportLabel,
+                    bandLabel = summary.frequencyMhz?.let { if (it >= 4900) "5 GHz" else "2.4 GHz" },
+                    rssiDbm = null,
+                    status = DeviceReachabilityStatus.RESPONSIVE,
+                    isLocalHost = true,
+                    rttMs = 0L,
+                    sourceLabel = "Interface Lokal (${summary.interfaceName})",
+                    markNewIfAbsentIn = null
+                )
+            }
+
+            // 3. Baca neighbor/ARP table yang sudah tersedia
+            val initialNeighbors = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                NetworkTools.readNeighborTable()
+            }
+            initialNeighbors.forEach { (ip, mac) ->
+                if (ip != summary.gatewayIp && ip != summary.localIpv4) {
+                    val key = mac
+                    val (reachable, rtt) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        NetworkTools.probeHostReachability(ip)
+                    }
+                    val host = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        NetworkTools.resolveHostnameSafe(ip)
+                    }
+                    respondedKeysThisRun.add(key)
+                    upsertNetworkDevice(
+                        key = key,
+                        ip = ip,
+                        mac = mac,
+                        hostname = host,
+                        category = DeviceCategory.OTHER_NETWORK,
+                        medium = "ARP / Neighbor Cache",
+                        bandLabel = null,
+                        rssiDbm = null,
+                        status = if (reachable) DeviceReachabilityStatus.RESPONSIVE else DeviceReachabilityStatus.NO_RESPONSE,
+                        isLocalHost = false,
+                        rttMs = if (reachable) rtt else null,
+                        sourceLabel = "Neighbor Table",
+                        markNewIfAbsentIn = if (hasCompletedInitialDeviceScan) existingKeysSnapshot else null
+                    )
+                }
+            }
+            publishNetworkDeviceList()
+
+            // 4. Pemindaian subnet aktif (1..254) secara paralel aman
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val semaphore = Semaphore(24)
+                var completed = 0
+                coroutineScope {
+                    (1..254).map { octet ->
+                        async {
+                            semaphore.withPermit {
+                                if (!isActive) return@withPermit
+                                val ip = "$prefix.$octet"
+                                if (ip != summary.localIpv4 && ip != summary.gatewayIp) {
+                                    val (reachable, rtt) = NetworkTools.probeHostReachability(ip)
+                                    if (reachable) {
+                                        val neighborMap = NetworkTools.readNeighborTable()
+                                        val mac = neighborMap[ip]
+                                        val host = NetworkTools.resolveHostnameSafe(ip)
+                                        val key = mac ?: ip
+                                        synchronized(respondedKeysThisRun) {
+                                            respondedKeysThisRun.add(key)
+                                        }
+                                        upsertNetworkDevice(
+                                            key = key,
+                                            ip = ip,
+                                            mac = mac,
+                                            hostname = host,
+                                            category = DeviceCategory.OTHER_NETWORK,
+                                            medium = "LAN / Subnet Aktif",
+                                            bandLabel = null,
+                                            rssiDbm = null,
+                                            status = DeviceReachabilityStatus.RESPONSIVE,
+                                            isLocalHost = false,
+                                            rttMs = rtt,
+                                            sourceLabel = "Mode A Basic Scan",
+                                            markNewIfAbsentIn = if (hasCompletedInitialDeviceScan) existingKeysSnapshot else null
+                                        )
+                                        publishNetworkDeviceList()
+                                    }
+                                }
+                                synchronized(semaphore) {
+                                    completed++
+                                    if (completed % 12 == 0 || completed == 254) {
+                                        _deviceRadarState.update {
+                                            it.copy(scanProgress = (completed.toFloat() / 254f).coerceIn(0f, 1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            // 5. Tandai perangkat sebelumnya yang tidak merespons kali ini sebagai NO_RESPONSE (jangan klaim offline!)
+            synchronized(networkDeviceMap) {
+                networkDeviceMap.entries.forEach { (key, dev) ->
+                    if (!respondedKeysThisRun.contains(key) &&
+                        !dev.isLocalHost &&
+                        dev.status == DeviceReachabilityStatus.RESPONSIVE
+                    ) {
+                        networkDeviceMap[key] = dev.copy(
+                            status = DeviceReachabilityStatus.NO_RESPONSE,
+                            isNewDevice = false
+                        )
+                    }
+                }
+            }
+
+            hasCompletedInitialDeviceScan = true
+            val endTime = System.currentTimeMillis()
+            publishNetworkDeviceList()
+            val totalFound = _deviceRadarState.value.devices.size
+            val noResp = _deviceRadarState.value.noResponseCount
+            _deviceRadarState.update {
+                it.copy(
+                    isDeviceScanning = false,
+                    scanProgress = 1f,
+                    lastScanMillis = endTime,
+                    statusMessage = "Mode A selesai (${(endTime - nowStart) / 1000.0}s) • $totalFound perangkat ($noResp tidak merespons)"
+                )
+            }
+        }
+    }
+
+    fun stopBasicDeviceScan() {
+        deviceRadarJob?.cancel()
+        deviceRadarJob = null
+        _deviceRadarState.update {
+            it.copy(
+                isDeviceScanning = false,
+                statusMessage = "Pemindaian jaringan lokal dihentikan."
+            )
+        }
+    }
+
+    fun updateRouterConfig(
+        routerIp: String? = null,
+        username: String? = null,
+        password: String? = null,
+        brand: RouterBrand? = null,
+        modelName: String? = null,
+        useHttps: Boolean? = null,
+        port: Int? = null,
+        savePassword: Boolean? = null
+    ) {
+        _deviceRadarState.update { state ->
+            val current = state.routerConfig
+            val nextBrand = brand ?: current.brand
+            val nextHttps = useHttps ?: current.useHttps
+            val nextModel = modelName ?: if (brand != null && brand != current.brand) {
+                brand.suggestedModels.first()
+            } else {
+                current.modelName
+            }
+            val nextPort = port ?: if (useHttps != null && useHttps != current.useHttps) {
+                if (useHttps) 443 else 80
+            } else {
+                current.port
+            }
+            state.copy(
+                routerConfig = current.copy(
+                    routerIp = routerIp ?: current.routerIp,
+                    username = username ?: current.username,
+                    password = password ?: current.password,
+                    brand = nextBrand,
+                    modelName = nextModel,
+                    useHttps = nextHttps,
+                    port = nextPort.coerceIn(1, 65535)
+                ),
+                saveRouterPassword = savePassword ?: state.saveRouterPassword
+            )
+        }
+    }
+
+    fun clearSavedRouterPassword() {
+        credentialStore.clearSavedPassword()
+        _deviceRadarState.update { state ->
+            state.copy(
+                routerConfig = state.routerConfig.copy(password = ""),
+                hasSavedEncryptedPassword = false,
+                routerStatusMessage = "Password terenkripsi dihapus dari Keystore."
+            )
+        }
+    }
+
+    fun connectAndScanRouter() {
+        val snapshot = _deviceRadarState.value
+        val config = snapshot.routerConfig
+        val savePw = snapshot.saveRouterPassword
+        credentialStore.saveRouterProfile(config, savePassword = savePw)
+
+        deviceRadarJob?.cancel()
+        deviceRadarJob = viewModelScope.launch {
+            _deviceRadarState.update {
+                it.copy(
+                    scanMode = DeviceScanMode.ROUTER_LOGIN,
+                    isDeviceScanning = true,
+                    routerConnectionStatus = RouterConnectionStatus.CONNECTING,
+                    routerStatusMessage = "Menghubungkan ke ${config.brand.displayName} (${config.routerIp})...",
+                    hasSavedEncryptedPassword = savePw && config.password.isNotEmpty()
+                )
+            }
+
+            val adapter = RouterAdapterRegistry.forBrand(config.brand)
+            val result = adapter.connectAndFetchClients(config)
+
+            if (!result.success) {
+                _deviceRadarState.update {
+                    it.copy(
+                        isDeviceScanning = false,
+                        routerConnectionStatus = RouterConnectionStatus.ERROR,
+                        routerStatusMessage = result.message,
+                        statusMessage = result.message
+                    )
+                }
+                return@launch
+            }
+
+            applyRouterClientsToMap(result.clients, config.routerIp)
+            val now = System.currentTimeMillis()
+            _deviceRadarState.update {
+                it.copy(
+                    isDeviceScanning = false,
+                    lastScanMillis = now,
+                    routerConnectionStatus = RouterConnectionStatus.CONNECTED,
+                    routerStatusMessage = result.message,
+                    routerModelDetected = result.routerModelDetected ?: config.modelName,
+                    statusMessage = result.message
+                )
+            }
+        }
+    }
+
+    fun refreshRouterClients() {
+        val snapshot = _deviceRadarState.value
+        val config = snapshot.routerConfig
+        deviceRadarJob?.cancel()
+        deviceRadarJob = viewModelScope.launch {
+            _deviceRadarState.update {
+                it.copy(
+                    isDeviceScanning = true,
+                    routerStatusMessage = "Menyegarkan daftar klien dari ${config.brand.displayName}..."
+                )
+            }
+            val adapter = RouterAdapterRegistry.forBrand(config.brand)
+            val result = adapter.fetchClients(config)
+            if (result.success) {
+                applyRouterClientsToMap(result.clients, config.routerIp)
+                _deviceRadarState.update {
+                    it.copy(
+                        isDeviceScanning = false,
+                        lastScanMillis = System.currentTimeMillis(),
+                        routerConnectionStatus = RouterConnectionStatus.CONNECTED,
+                        routerStatusMessage = result.message,
+                        statusMessage = result.message
+                    )
+                }
+            } else {
+                _deviceRadarState.update {
+                    it.copy(
+                        isDeviceScanning = false,
+                        routerConnectionStatus = RouterConnectionStatus.ERROR,
+                        routerStatusMessage = result.message,
+                        statusMessage = result.message
+                    )
+                }
+            }
+        }
+    }
+
+    fun disconnectRouter() {
+        val config = _deviceRadarState.value.routerConfig
+        viewModelScope.launch {
+            RouterAdapterRegistry.forBrand(config.brand).disconnect(config)
+            _deviceRadarState.update {
+                it.copy(
+                    routerConnectionStatus = RouterConnectionStatus.DISCONNECTED,
+                    routerStatusMessage = "Koneksi administrasi router diputuskan.",
+                    statusMessage = "Mode B terputus dari router."
+                )
+            }
+        }
+    }
+
+    private fun applyRouterClientsToMap(clients: List<RouterClientInfo>, routerIp: String) {
+        val existingKeysSnapshot = synchronized(networkDeviceMap) { networkDeviceMap.keys.toSet() }
+        val seenKeys = HashSet<String>()
+
+        // Pastikan titik Gateway Router hadir di peta
+        if (routerIp.isNotBlank() && routerIp != "-") {
+            seenKeys.add(routerIp)
+            upsertNetworkDevice(
+                key = routerIp,
+                ip = routerIp,
+                mac = null,
+                hostname = "Router ${_deviceRadarState.value.routerConfig.brand.displayName}",
+                category = DeviceCategory.ROUTER_GATEWAY,
+                medium = "Router Utama",
+                bandLabel = null,
+                rssiDbm = null,
+                status = DeviceReachabilityStatus.RESPONSIVE,
+                isLocalHost = false,
+                rttMs = null,
+                sourceLabel = "Mode B Gateway",
+                markNewIfAbsentIn = null
+            )
+        }
+
+        clients.forEach { client ->
+            val key = client.macAddress?.uppercase() ?: client.ipAddress
+            seenKeys.add(key)
+            val isWireless = client.rssiDbm != null ||
+                client.bandLabel != null ||
+                client.connectionMedium?.contains("Wi-Fi", true) == true
+            val isWired = client.connectionMedium?.contains("LAN", true) == true ||
+                client.connectionMedium?.contains("ether", true) == true
+            val category = when {
+                isWireless -> DeviceCategory.WIFI_CLIENT
+                isWired -> DeviceCategory.WIRED_LAN
+                else -> DeviceCategory.OTHER_NETWORK
+            }
+            val status = if (client.isOnline) {
+                DeviceReachabilityStatus.RESPONSIVE
+            } else {
+                DeviceReachabilityStatus.OFFLINE
+            }
+
+            upsertNetworkDevice(
+                key = key,
+                ip = client.ipAddress,
+                mac = client.macAddress,
+                hostname = client.hostname,
+                category = category,
+                medium = client.connectionMedium ?: category.label,
+                bandLabel = client.bandLabel,
+                rssiDbm = client.rssiDbm,
+                status = status,
+                isLocalHost = false,
+                rttMs = null,
+                sourceLabel = client.sourceDetail,
+                markNewIfAbsentIn = if (hasCompletedInitialDeviceScan) existingKeysSnapshot else null
+            )
+        }
+
+        hasCompletedInitialDeviceScan = true
+        publishNetworkDeviceList()
+    }
+
+    private fun upsertNetworkDevice(
+        key: String,
+        ip: String,
+        mac: String?,
+        hostname: String?,
+        category: DeviceCategory,
+        medium: String,
+        bandLabel: String?,
+        rssiDbm: Int?,
+        status: DeviceReachabilityStatus,
+        isLocalHost: Boolean,
+        rttMs: Long?,
+        sourceLabel: String,
+        markNewIfAbsentIn: Set<String>?
+    ) {
+        val now = System.currentTimeMillis()
+        val calOffset = _deviceRadarState.value.proximityCalibrationDbm
+        val normalizedMac = mac?.uppercase()
+        val vendorInfo = normalizedMac?.let { OuiLookup.lookup(it) }
+        val vendorName = vendorInfo?.vendorName ?: when (category) {
+            DeviceCategory.ROUTER_GATEWAY -> "Gateway Router"
+            else -> "Host Jaringan"
+        }
+
+        synchronized(networkDeviceMap) {
+            val prev = networkDeviceMap[key]
+            val finalMac = normalizedMac ?: prev?.macAddress
+            val finalIp = if (ip.isNotBlank() && ip != "-") ip else (prev?.ipAddress ?: "-")
+            val finalHostname = hostname?.takeIf { it.isNotBlank() } ?: prev?.hostname
+            val finalDisplayName = finalHostname
+                ?: vendorName.takeIf { it != "Host Jaringan" && !it.contains("Tidak Dikenal", true) }
+                ?: finalIp
+            val finalRssi = rssiDbm ?: prev?.rssiDbm
+            val finalBand = bandLabel ?: prev?.bandLabel
+            val finalCategory = if (prev != null && prev.category == DeviceCategory.ROUTER_GATEWAY) {
+                DeviceCategory.ROUTER_GATEWAY
+            } else {
+                category
+            }
+
+            val isNew = if (prev == null) {
+                markNewIfAbsentIn != null && !markNewIfAbsentIn.contains(key)
+            } else {
+                prev.isNewDevice
+            }
+
+            val logicalAngle = computeLogicalSectorAngle(key, finalCategory)
+            val proxAngle = ((key.hashCode() and 0x7FFFFFFF) % 360).toFloat()
+
+            networkDeviceMap[key] = TrackedNetworkDevice(
+                id = key,
+                displayName = finalDisplayName,
+                ipAddress = finalIp,
+                macAddress = finalMac,
+                hostname = finalHostname,
+                vendor = if (finalMac != null) OuiLookup.lookup(finalMac).vendorName else vendorName,
+                category = finalCategory,
+                connectionMedium = medium,
+                bandLabel = finalBand,
+                rssiDbm = finalRssi,
+                proximityLevel = classifySignalProximity(finalRssi, calOffset),
+                status = status,
+                isNewDevice = isNew,
+                isLocalHost = isLocalHost || (prev?.isLocalHost == true),
+                rttMs = rttMs ?: prev?.rttMs,
+                sourceLabel = sourceLabel,
+                logicalAngleDeg = prev?.logicalAngleDeg ?: logicalAngle,
+                proximityAngleDeg = prev?.proximityAngleDeg ?: proxAngle,
+                firstSeenMillis = prev?.firstSeenMillis ?: now,
+                lastSeenMillis = now
+            )
+        }
+    }
+
+    private fun computeLogicalSectorAngle(key: String, category: DeviceCategory): Float {
+        val hashOffset = ((key.hashCode() and 0x7FFFFFFF) % 90).toFloat()
+        return when (category) {
+            DeviceCategory.ROUTER_GATEWAY -> 0f
+            DeviceCategory.WIFI_CLIENT -> (315f + hashOffset) % 360f // Sektor atas-kanan/kiri
+            DeviceCategory.WIRED_LAN -> (75f + hashOffset) % 360f   // Sektor kanan-bawah
+            DeviceCategory.OTHER_NETWORK -> (195f + hashOffset) % 360f // Sektor kiri-bawah
+        }
+    }
+
+    private fun classifySignalProximity(rssiDbm: Int?, calibrationOffsetDbm: Int): SignalProximityLevel {
+        if (rssiDbm == null) return SignalProximityLevel.TANPA_RSSI
+        val adjusted = rssiDbm + calibrationOffsetDbm
+        return when {
+            adjusted >= -50 -> SignalProximityLevel.SANGAT_KUAT
+            adjusted >= -62 -> SignalProximityLevel.KUAT
+            adjusted >= -74 -> SignalProximityLevel.SEDANG
+            adjusted >= -85 -> SignalProximityLevel.LEMAH
+            else -> SignalProximityLevel.SANGAT_LEMAH
+        }
+    }
+
+    private fun publishNetworkDeviceList() {
+        val sorted = synchronized(networkDeviceMap) {
+            networkDeviceMap.values.sortedWith(
+                compareBy<TrackedNetworkDevice> { it.category.ordinal }
+                    .thenByDescending { it.status == DeviceReachabilityStatus.RESPONSIVE }
+                    .thenBy { it.ipAddress.substringAfterLast(".").toIntOrNull() ?: 999 }
+            )
+        }
+        _deviceRadarState.update { it.copy(devices = sorted) }
     }
 
     fun updateNetworkTargetHost(host: String) {
@@ -1522,6 +2269,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         tracerouteJob?.cancel()
         portScanJob?.cancel()
         lanScanJob?.cancel()
+        deviceRadarJob?.cancel()
         sensorManager.unregisterListener(this)
         if (isRadioStateReceiverRegistered) {
             try {

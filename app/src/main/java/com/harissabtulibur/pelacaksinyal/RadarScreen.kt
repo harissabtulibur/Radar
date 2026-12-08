@@ -177,6 +177,7 @@ private data class ProjectedRadarDot(
 fun RadarScreen(viewModel: RadarViewModel) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val networkState by viewModel.networkState.collectAsStateWithLifecycle()
+    val deviceState by viewModel.deviceRadarState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -185,6 +186,8 @@ fun RadarScreen(viewModel: RadarViewModel) {
     var showNetworkSheet by remember { mutableStateOf(false) }
     var showEditPointDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showRouterLoginSheet by remember { mutableStateOf(false) }
+    var showProximityCalibrationDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -238,15 +241,29 @@ fun RadarScreen(viewModel: RadarViewModel) {
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         CompactTopBar(
-            isScanning = uiState.isScanning,
+            isScanning = if (deviceState.activeTab == AppRadarTab.RF_RADAR) {
+                uiState.isScanning
+            } else {
+                deviceState.isDeviceScanning
+            },
             is3DMode = uiState.is3DMode && uiState.hasGyroscope,
             hasGyroscope = uiState.hasGyroscope,
             refreshRateHz = uiState.refreshRateHz,
             onToggleScan = {
-                if (!uiState.permissionState.canScanAny) {
-                    permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
+                if (deviceState.activeTab == AppRadarTab.WIFI_DEVICE_RADAR) {
+                    if (deviceState.isDeviceScanning) {
+                        viewModel.stopBasicDeviceScan()
+                    } else if (deviceState.scanMode == DeviceScanMode.BASIC_SCAN) {
+                        viewModel.startBasicDeviceScan()
+                    } else {
+                        showRouterLoginSheet = true
+                    }
                 } else {
-                    viewModel.toggleScanning()
+                    if (!uiState.permissionState.canScanAny) {
+                        permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
+                    } else {
+                        viewModel.toggleScanning()
+                    }
                 }
             },
             onToggle3D = { viewModel.toggle3DMode() },
@@ -258,100 +275,135 @@ fun RadarScreen(viewModel: RadarViewModel) {
             onOpenAbout = { showAboutDialog = true }
         )
 
-        if (uiState.permissionState.isBluetoothSupported && !uiState.permissionState.canScanBle) {
-            BluetoothActionBanner(
-                permissionState = uiState.permissionState,
-                onRequestBtPermission = {
-                    permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
-                },
-                onEnableBluetooth = requestEnableBluetooth
-            )
-        }
-
-        if (!uiState.permissionState.canScanWifi) {
-            PermissionWarningBanner(
-                permissionState = uiState.permissionState,
-                onResolveClick = { viewModel.openPermissionDialog() }
-            )
-        }
-
-        // Radar Interaktif 2D & 3D (Zoom In/Out + Edit Titik)
-        SignalRadarCard(
-            uiState = uiState,
-            onSelectDevice = { id -> viewModel.selectDevice(id) },
-            onLongPressDevice = { id ->
-                if (uiState.selectedDeviceId != id) {
-                    viewModel.selectDevice(id)
-                }
-                viewModel.setEditPointMode(true)
-            },
-            onManualDrag = { dx, dy ->
-                viewModel.adjustManualOrientation(deltaAzimuth = dx * 0.45f, deltaPitch = dy * 0.2f)
-            },
-            onPinchZoom = { zoomFactor ->
-                viewModel.setRadarZoom(uiState.radarZoom * zoomFactor)
-            },
-            onZoomIn = { viewModel.zoomInRadar() },
-            onZoomOut = { viewModel.zoomOutRadar() },
-            onResetZoom = { viewModel.resetRadarZoom() },
-            onToggleExpand = { viewModel.toggleRadarExpanded() },
-            onDragEditBearing = { bearingDeg ->
-                viewModel.updateEditingLiveBearing(bearingDeg)
-            },
-            onCommitDragEdit = { viewModel.commitLiveRadarDragEdit() },
-            onCancelDragEdit = { viewModel.cancelLiveRadarDragEdit() }
+        AppModeSwitcherBar(
+            activeTab = deviceState.activeTab,
+            newDeviceCount = deviceState.newDeviceCount,
+            onSelectTab = { viewModel.setAppRadarTab(it) }
         )
 
-        // Kartu Pelacak Target (Real-time jarak + tombol Edit Titik & Geser di Radar)
-        AnimatedVisibility(
-            visible = uiState.selectedDevice != null,
-            enter = fadeIn() + expandVertically(),
-            exit = fadeOut() + shrinkVertically()
-        ) {
-            uiState.selectedDevice?.let { target ->
-                TargetTrackerCard(
-                    device = target,
-                    windowSize = uiState.movingAverageWindow,
-                    refreshRateHz = uiState.refreshRateHz,
-                    isEditPointMode = uiState.isEditPointMode,
-                    onResetPeak = { viewModel.resetSelectedPeakRssi() },
-                    onOpenEditDialog = { showEditPointDialog = true },
-                    onToggleDragEditMode = { viewModel.setEditPointMode(!uiState.isEditPointMode) },
-                    onClose = { viewModel.selectDevice(null) }
+        if (deviceState.activeTab == AppRadarTab.WIFI_DEVICE_RADAR) {
+            WifiDeviceRadarContent(
+                deviceState = deviceState,
+                networkSummary = networkState.networkSummary,
+                onRefreshNetwork = { viewModel.refreshNetworkSummary() },
+                onSelectScanMode = { viewModel.setDeviceScanMode(it) },
+                onSelectPositionMode = { viewModel.setDeviceRadarPositionMode(it) },
+                onStartBasicScan = { viewModel.startBasicDeviceScan() },
+                onStopBasicScan = { viewModel.stopBasicDeviceScan() },
+                onOpenRouterLoginSheet = { showRouterLoginSheet = true },
+                onRefreshRouterClients = { viewModel.refreshRouterClients() },
+                onOpenCalibrationDialog = { showProximityCalibrationDialog = true },
+                onSelectDevice = { viewModel.selectNetworkDevice(it) },
+                onZoomIn = { viewModel.zoomInDeviceRadar() },
+                onZoomOut = { viewModel.zoomOutDeviceRadar() },
+                onResetZoom = { viewModel.resetDeviceRadarZoom() },
+                onPinchZoom = { factor -> viewModel.setDeviceRadarZoom(deviceState.deviceRadarZoom * factor) },
+                onClearNewBadges = { viewModel.clearNewDeviceMarkers() },
+                onClearDevices = { viewModel.clearDiscoveredNetworkDevices() },
+                onInspectIpInNetTools = { ip ->
+                    viewModel.updateNetworkTargetHost(ip)
+                    viewModel.refreshNetworkSummary()
+                    showNetworkSheet = true
+                }
+            )
+        } else {
+            if (uiState.permissionState.isBluetoothSupported && !uiState.permissionState.canScanBle) {
+                BluetoothActionBanner(
+                    permissionState = uiState.permissionState,
+                    onRequestBtPermission = {
+                        permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
+                    },
+                    onEnableBluetooth = requestEnableBluetooth
                 )
             }
-        }
 
-        FilterTabRow(
-            selectedFilter = uiState.selectedFilter,
-            totalCount = uiState.devices.size,
-            wifiCount = uiState.devices.count { it.type == SignalType.WIFI },
-            bleCount = uiState.devices.count { it.type == SignalType.BLUETOOTH },
-            channelCount = uiState.wifiChannelSummaries.size,
-            onSelectFilter = { viewModel.selectFilter(it) },
-            onOpenChannelCheck = { showChannelSheet = true },
-            onOpenNetworkTools = {
-                viewModel.refreshNetworkSummary()
-                showNetworkSheet = true
+            if (!uiState.permissionState.canScanWifi) {
+                PermissionWarningBanner(
+                    permissionState = uiState.permissionState,
+                    onResolveClick = { viewModel.openPermissionDialog() }
+                )
             }
-        )
 
-        CompactDeviceList(
-            devices = uiState.filteredDevices,
-            selectedDeviceId = uiState.selectedDeviceId,
-            isScanning = uiState.isScanning,
-            onSelectDevice = { id -> viewModel.selectDevice(id) },
-            modifier = Modifier.weight(1f)
-        )
+            // Radar Interaktif 2D & 3D (Zoom In/Out + Edit Titik)
+            SignalRadarCard(
+                uiState = uiState,
+                onSelectDevice = { id -> viewModel.selectDevice(id) },
+                onLongPressDevice = { id ->
+                    if (uiState.selectedDeviceId != id) {
+                        viewModel.selectDevice(id)
+                    }
+                    viewModel.setEditPointMode(true)
+                },
+                onManualDrag = { dx, dy ->
+                    viewModel.adjustManualOrientation(deltaAzimuth = dx * 0.45f, deltaPitch = dy * 0.2f)
+                },
+                onPinchZoom = { zoomFactor ->
+                    viewModel.setRadarZoom(uiState.radarZoom * zoomFactor)
+                },
+                onZoomIn = { viewModel.zoomInRadar() },
+                onZoomOut = { viewModel.zoomOutRadar() },
+                onResetZoom = { viewModel.resetRadarZoom() },
+                onToggleExpand = { viewModel.toggleRadarExpanded() },
+                onDragEditBearing = { bearingDeg ->
+                    viewModel.updateEditingLiveBearing(bearingDeg)
+                },
+                onCommitDragEdit = { viewModel.commitLiveRadarDragEdit() },
+                onCancelDragEdit = { viewModel.cancelLiveRadarDragEdit() }
+            )
+
+            // Kartu Pelacak Target (Real-time jarak + tombol Edit Titik & Geser di Radar)
+            val selectedForTracker = uiState.selectedDevice
+            AnimatedVisibility(
+                visible = selectedForTracker != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                if (selectedForTracker != null) {
+                    TargetTrackerCard(
+                        device = selectedForTracker,
+                        windowSize = uiState.movingAverageWindow,
+                        refreshRateHz = uiState.refreshRateHz,
+                        isEditPointMode = uiState.isEditPointMode,
+                        onResetPeak = { viewModel.resetSelectedPeakRssi() },
+                        onOpenEditDialog = { showEditPointDialog = true },
+                        onToggleDragEditMode = { viewModel.setEditPointMode(!uiState.isEditPointMode) },
+                        onClose = { viewModel.selectDevice(null) }
+                    )
+                }
+            }
+
+            FilterTabRow(
+                selectedFilter = uiState.selectedFilter,
+                totalCount = uiState.devices.size,
+                wifiCount = uiState.devices.count { it.type == SignalType.WIFI },
+                bleCount = uiState.devices.count { it.type == SignalType.BLUETOOTH },
+                channelCount = uiState.wifiChannelSummaries.size,
+                onSelectFilter = { viewModel.selectFilter(it) },
+                onOpenChannelCheck = { showChannelSheet = true },
+                onOpenNetworkTools = {
+                    viewModel.refreshNetworkSummary()
+                    showNetworkSheet = true
+                }
+            )
+
+            CompactDeviceList(
+                devices = uiState.filteredDevices,
+                selectedDeviceId = uiState.selectedDeviceId,
+                isScanning = uiState.isScanning,
+                onSelectDevice = { id -> viewModel.selectDevice(id) },
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 
-    if (showEditPointDialog && uiState.selectedDevice != null) {
+    val selectedForEditDialog = uiState.selectedDevice
+    if (showEditPointDialog && selectedForEditDialog != null) {
         EditPointDialog(
-            device = uiState.selectedDevice!!,
+            device = selectedForEditDialog,
             onDismiss = { showEditPointDialog = false },
             onSave = { customName, bearingDeg, txOffset, manualDist ->
                 viewModel.saveDevicePointEdit(
-                    deviceId = uiState.selectedDevice!!.id,
+                    deviceId = selectedForEditDialog.id,
                     customName = customName,
                     bearingDegrees = bearingDeg,
                     txPowerOffsetDbm = txOffset,
@@ -360,9 +412,40 @@ fun RadarScreen(viewModel: RadarViewModel) {
                 showEditPointDialog = false
             },
             onResetDefault = {
-                viewModel.resetDevicePointEdit(uiState.selectedDevice!!.id)
+                viewModel.resetDevicePointEdit(selectedForEditDialog.id)
                 showEditPointDialog = false
             }
+        )
+    }
+
+    if (showRouterLoginSheet) {
+        RouterLoginSheet(
+            deviceState = deviceState,
+            gatewaySuggestion = networkState.networkSummary.gatewayIp,
+            onDismiss = { showRouterLoginSheet = false },
+            onUpdateConfig = { ip, user, pass, brand, model, https, port, savePw ->
+                viewModel.updateRouterConfig(
+                    routerIp = ip,
+                    username = user,
+                    password = pass,
+                    brand = brand,
+                    modelName = model,
+                    useHttps = https,
+                    port = port,
+                    savePassword = savePw
+                )
+            },
+            onConnect = { viewModel.connectAndScanRouter() },
+            onDisconnect = { viewModel.disconnectRouter() },
+            onClearPassword = { viewModel.clearSavedRouterPassword() }
+        )
+    }
+
+    if (showProximityCalibrationDialog) {
+        ProximityCalibrationDialog(
+            currentOffsetDbm = deviceState.proximityCalibrationDbm,
+            onOffsetChange = { viewModel.updateProximityCalibrationDbm(it) },
+            onDismiss = { showProximityCalibrationDialog = false }
         )
     }
 
@@ -845,7 +928,8 @@ private fun SignalRadarCard(
             }
 
             // Mode Edit Titik Banner di atas Canvas
-            if (uiState.isEditPointMode && uiState.selectedDevice != null) {
+            val editingSelected = uiState.selectedDevice
+            if (uiState.isEditPointMode && editingSelected != null) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = ZoneYellow.copy(alpha = 0.14f),
@@ -859,7 +943,7 @@ private fun SignalRadarCard(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Edit Titik: ${uiState.selectedDevice.name}",
+                                text = "Edit Titik: ${editingSelected.name}",
                                 fontSize = 11.5.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = ZoneYellow,
@@ -867,7 +951,7 @@ private fun SignalRadarCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "Seret jari di radar ke arah benar (${(uiState.editingLiveBearing ?: uiState.selectedDevice.bearingDegrees).toInt()}°)",
+                                text = "Seret jari di radar ke arah benar (${(uiState.editingLiveBearing ?: editingSelected.bearingDegrees).toInt()}°)",
                                 fontSize = 10.5.sp,
                                 color = Color(0xFFFEF08A)
                             )
@@ -2604,7 +2688,7 @@ private fun LanScanTabContent(
             } else if (prefix.isNotBlank()) {
                 "Pindai Perangkat LAN ($prefix.1–254)"
             } else {
-                "Sambungkan ke Wi-Fi untuk Scan LAN"
+                "Sambungkan ke Wi-Fi atau USB-C Ethernet"
             },
             color = Color(0xFF031525),
             fontWeight = FontWeight.Bold,
@@ -2623,7 +2707,7 @@ private fun LanScanTabContent(
 
     if (state.lanHosts.isEmpty() && !state.isLanScanning) {
         Text(
-            text = "Menemukan IP aktif, MAC address, dan vendor di jaringan Wi-Fi lokal Anda. Ketuk hasil host untuk cek Port/Ping.",
+            text = "Menemukan IP aktif, MAC address, dan vendor di jaringan Wi-Fi atau adapter Ethernet USB-C lokal Anda. Ketuk hasil host untuk cek Port/Ping.",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

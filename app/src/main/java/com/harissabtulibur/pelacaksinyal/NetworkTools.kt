@@ -27,11 +27,14 @@ import java.net.Socket
 
 data class NetworkInterfaceSummary(
     val transportLabel: String = "Tidak Terhubung",
+    val isEthernetConnected: Boolean = false,
+    val isWifiConnected: Boolean = false,
     val interfaceName: String = "-",
     val localIpv4: String = "-",
     val localIpv6: String = "-",
     val gatewayIp: String = "-",
     val subnetPrefix: String = "",
+    val prefixLength: Int = 24,
     val dnsServers: List<String> = emptyList(),
     val wifiSsid: String = "-",
     val linkSpeedMbps: Int? = null,
@@ -88,6 +91,7 @@ object NetworkTools {
     private val pingSeqRegex = Regex("icmp_seq=([0-9]+)", RegexOption.IGNORE_CASE)
     private val fromIpRegex = Regex("From\\s+([0-9a-fA-F.:]+)", RegexOption.IGNORE_CASE)
     private val bytesFromIpRegex = Regex("from\\s+([0-9a-fA-F.:]+)", RegexOption.IGNORE_CASE)
+    private val macRegex = Regex("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
 
     val commonPorts: List<Pair<Int, String>> = listOf(
         21 to "FTP",
@@ -119,22 +123,24 @@ object NetworkTools {
         val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
         val linkProps: LinkProperties? = activeNet?.let { cm.getLinkProperties(it) }
 
+        val isEth = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+        val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+
         val transportLabel = when {
             caps == null -> "Tidak Terhubung"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            isEth -> "Ethernet / LAN (USB-C)"
+            isWifi -> "Wi-Fi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Data Seluler"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
             else -> "Jaringan Aktif"
         }
 
         val linkAddresses = linkProps?.linkAddresses.orEmpty()
-        var ipv4 = linkAddresses
-            .map { it.address }
-            .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-            ?.hostAddress
+        val ipv4Link = linkAddresses.firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress }
+        var ipv4 = ipv4Link?.address?.hostAddress
+        val prefixLen = ipv4Link?.prefixLength ?: 24
 
-        var ipv6 = linkAddresses
+        val ipv6 = linkAddresses
             .map { it.address }
             .firstOrNull { it is Inet6Address && !it.isLoopbackAddress }
             ?.hostAddress
@@ -148,7 +154,7 @@ object NetworkTools {
             ?.firstOrNull { route ->
                 route.isDefaultRoute && route.gateway != null && route.gateway is Inet4Address
             }?.gateway?.hostAddress
-            ?: linkProps?.routes?.firstOrNull { it.gateway != null }?.gateway?.hostAddress
+            ?: linkProps?.routes?.firstOrNull { it.gateway is Inet4Address }?.gateway?.hostAddress
             ?: "-"
 
         val prefix = ipv4?.let { ip ->
@@ -156,7 +162,7 @@ object NetworkTools {
             if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}" else ""
         } ?: ""
 
-        val dnsList = linkProps?.dnsAddresses
+        val dnsList = linkProps?.dnsServers
             ?.mapNotNull { it.hostAddress }
             ?.distinct()
             ?: emptyList()
@@ -166,7 +172,7 @@ object NetworkTools {
         var linkSpeed: Int? = null
         var freqMhz: Int? = null
 
-        if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true && wifiManager != null) {
+        if (isWifi && wifiManager != null) {
             try {
                 @Suppress("DEPRECATION")
                 val info = wifiManager.connectionInfo
@@ -184,11 +190,14 @@ object NetworkTools {
 
         NetworkInterfaceSummary(
             transportLabel = transportLabel,
+            isEthernetConnected = isEth,
+            isWifiConnected = isWifi,
             interfaceName = linkProps?.interfaceName ?: "-",
             localIpv4 = ipv4 ?: "-",
             localIpv6 = ipv6 ?: "-",
             gatewayIp = gateway,
             subnetPrefix = prefix,
+            prefixLength = prefixLen,
             dnsServers = dnsList,
             wifiSsid = ssid,
             linkSpeedMbps = linkSpeed,
@@ -512,32 +521,17 @@ object NetworkTools {
                     semaphore.withPermit {
                         if (!isActive) return@withPermit
                         val ip = "$subnetPrefix.$octet"
-                        val startNs = System.nanoTime()
-                        val reachable = try {
-                            val addr = InetAddress.getByName(ip)
-                            addr.isReachable(350) ||
-                                tryTcpConnect(ip, 80, 220) ||
-                                tryTcpConnect(ip, 443, 220) ||
-                                tryTcpConnect(ip, 22, 220)
-                        } catch (_: Exception) {
-                            false
-                        }
-                        val rtt = (System.nanoTime() - startNs) / 1_000_000L
+                        val (reachable, rtt) = probeHostReachability(ip)
 
                         if (reachable) {
-                            val arpTable = readArpTable()
-                            val mac = arpTable[ip]
+                            val neighborMap = readNeighborTable()
+                            val mac = neighborMap[ip]
                             val vendor = if (mac != null) {
                                 OuiLookup.lookup(mac).vendorName
                             } else {
                                 "Host Lokal"
                             }
-                            val hostName = try {
-                                val name = InetAddress.getByName(ip).canonicalHostName
-                                if (name != ip) name else null
-                            } catch (_: Exception) {
-                                null
-                            }
+                            val hostName = resolveHostnameSafe(ip)
                             onHostFound(
                                 LanHostResult(
                                     ipAddress = ip,
@@ -559,6 +553,46 @@ object NetworkTools {
         }
     }
 
+    fun probeHostReachability(ip: String): Pair<Boolean, Long> {
+        val startNs = System.nanoTime()
+        val reachable = try {
+            val addr = InetAddress.getByName(ip)
+            addr.isReachable(350) ||
+                tryTcpConnect(ip, 80, 220) ||
+                tryTcpConnect(ip, 443, 220) ||
+                tryTcpConnect(ip, 22, 220) ||
+                tryTcpConnect(ip, 445, 180) ||
+                tryTcpConnect(ip, 53, 180) ||
+                tryTcpConnect(ip, 8080, 180) ||
+                tryPingCommandOnce(ip)
+        } catch (_: Exception) {
+            false
+        }
+        val rtt = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        return reachable to rtt
+    }
+
+    fun resolveHostnameSafe(ip: String): String? {
+        return try {
+            val name = InetAddress.getByName(ip).canonicalHostName
+            if (name != ip && name.isNotBlank()) name else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun tryPingCommandOnce(ip: String): Boolean {
+        return try {
+            val process = ProcessBuilder("/system/bin/ping", "-c", "1", "-W", "1", ip)
+                .redirectErrorStream(true)
+                .start()
+            val exitCode = process.waitFor()
+            exitCode == 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun tryTcpConnect(host: String, port: Int, timeoutMs: Int): Boolean {
         return try {
             Socket().use { socket ->
@@ -570,21 +604,49 @@ object NetworkTools {
         }
     }
 
-    private fun readArpTable(): Map<String, String> {
+    fun readNeighborTable(): Map<String, String> {
         val map = HashMap<String, String>()
+        // 1. /proc/net/arp (sering tersedia pada Android lama / beberapa vendor)
         try {
             val arpFile = File("/proc/net/arp")
-            if (!arpFile.exists() || !arpFile.canRead()) return map
-            arpFile.readLines().drop(1).forEach { line ->
-                val parts = line.trim().split(Regex("\\s+"))
-                if (parts.size >= 4) {
-                    val ip = parts[0]
-                    val mac = parts[3].uppercase()
-                    if (mac != "00:00:00:00:00:00" && mac.contains(":")) {
-                        map[ip] = mac
+            if (arpFile.exists() && arpFile.canRead()) {
+                arpFile.readLines().drop(1).forEach { line ->
+                    val parts = line.trim().split(Regex("\\s+"))
+                    if (parts.size >= 4) {
+                        val ip = parts[0]
+                        val mac = parts[3].uppercase()
+                        if (mac != "00:00:00:00:00:00" && macRegex.matches(mac)) {
+                            map[ip] = mac
+                        }
                     }
                 }
             }
+        } catch (_: Exception) {
+        }
+
+        // 2. Fallback `ip neigh` (aman tanpa root pada sejumlah perangkat Android)
+        try {
+            val process = ProcessBuilder("ip", "neigh", "show")
+                .redirectErrorStream(true)
+                .start()
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val trimmed = line?.trim() ?: continue
+                    val parts = trimmed.split(Regex("\\s+"))
+                    if (parts.isEmpty()) continue
+                    val ip = parts[0]
+                    if (!ip.contains(".")) continue
+                    val macMatch = macRegex.find(trimmed)
+                    if (macMatch != null) {
+                        val mac = macMatch.value.uppercase()
+                        if (mac != "00:00:00:00:00:00" && !map.containsKey(ip)) {
+                            map[ip] = mac
+                        }
+                    }
+                }
+            }
+            process.waitFor()
         } catch (_: Exception) {
         }
         return map

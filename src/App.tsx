@@ -11,6 +11,9 @@ const projectFiles = [
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/RadarViewModel.kt',
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/OuiLookup.kt',
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/NetworkTools.kt',
+  'app/src/main/java/com/harissabtulibur/pelacaksinyal/SecureCredentialStore.kt',
+  'app/src/main/java/com/harissabtulibur/pelacaksinyal/RouterAdapters.kt',
+  'app/src/main/java/com/harissabtulibur/pelacaksinyal/DeviceRadarComponents.kt',
   'app/src/main/java/com/harissabtulibur/pelacaksinyal/RadarScreen.kt',
   '.github/workflows/build-apk.yml',
 ];
@@ -34,16 +37,16 @@ export default function App() {
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">
             <Smartphone className="w-5 h-5 text-emerald-400" />
-            <h2 className="font-semibold text-sm">Radar Fullscreen, Zoom & Edit Titik</h2>
+            <h2 className="font-semibold text-sm">Radar RF & Wi-Fi Device Radar</h2>
             <p className="text-xs text-slate-400">
-              Mode layar penuh 2D/3D, pinch zoom in/out radar, jarak real-time, serta geser, edit & simpan posisi titik secara permanen.
+              Radar sinyal RF 2D/3D + Wi-Fi Device Radar (Wi-Fi & USB-C Ethernet), Posisi Logis & Kedekatan Sinyal, zoom, serta edit & simpan titik.
             </p>
           </div>
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">
             <ShieldCheck className="w-5 h-5 text-sky-400" />
-            <h2 className="font-semibold text-sm">Alat Jaringan, Channel & Izin BT</h2>
+            <h2 className="font-semibold text-sm">Router Adapter & Android Keystore</h2>
             <p className="text-xs text-slate-400">
-              Ping, Traceroute, DNS Lookup, Port Scanner, Scan LAN, pemeriksa channel Wi-Fi/BLE, refresh rate 1–20 Hz & izin Bluetooth.
+              Mode A Basic Scan & Mode B Login Router (ZTE, Huawei, Fiberhome, TP-Link, MikroTik) dengan sandi terenkripsi Keystore + Ping/Traceroute.
             </p>
           </div>
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">
