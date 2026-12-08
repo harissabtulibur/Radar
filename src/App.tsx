@@ -40,9 +40,9 @@ export default function App() {
           </div>
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">
             <ShieldCheck className="w-5 h-5 text-sky-400" />
-            <h2 className="font-semibold text-sm">Izin & OUI Offline</h2>
+            <h2 className="font-semibold text-sm">Izin BT, Channel & Kalibrasi Live</h2>
             <p className="text-xs text-slate-400">
-              Deteksi vendor MAC address, MAC Acak privasi HP, dan dialog izin langsung ke Setelan Android.
+              Pengaturan refresh rate 1–20 Hz, moving average & jarak real-time, pemeriksa channel Wi-Fi/BLE, serta izin Bluetooth Scan/Connect & OUI offline.
             </p>
           </div>
           <div className="border border-slate-800 bg-[#0D1526] rounded-xl p-4 space-y-2">

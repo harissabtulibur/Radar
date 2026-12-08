@@ -1,5 +1,7 @@
 package com.harissabtulibur.pelacaksinyal
 
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -25,6 +27,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +48,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.BluetoothSearching
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeveloperMode
@@ -57,10 +61,13 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Router
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SettingsBluetooth
 import androidx.compose.material.icons.rounded.SignalCellularAlt
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.ViewInAr
@@ -77,6 +84,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -135,6 +143,7 @@ private val AlertRed = Color(0xFFF87171)
 private val CardBg = Color(0xFF0E1729)
 private val CardElevatedBg = Color(0xFF152238)
 private val CardBorder = Color(0xFF22334F)
+private val ZoneRedAccent = Color(0xFFF87171)
 
 private data class ProjectedRadarDot(
     val device: TrackedSignalDevice,
@@ -153,12 +162,25 @@ fun RadarScreen(viewModel: RadarViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showChannelSheet by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         viewModel.onPermissionsResult()
+    }
+
+    val bluetoothEnableLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        viewModel.onBluetoothEnableResult()
+    }
+
+    val requestEnableBluetooth: () -> Unit = {
+        launchBluetoothEnablePrompt(context) { intent ->
+            bluetoothEnableLauncher.launch(intent)
+        }
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -178,7 +200,7 @@ fun RadarScreen(viewModel: RadarViewModel) {
         val permState = viewModel.uiState.value.permissionState
         if (!permState.allPermissionsGranted) {
             permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
-        } else if (permState.isLocationServiceEnabled) {
+        } else if (permState.canScanAny) {
             viewModel.startScanning()
         } else {
             viewModel.openPermissionDialog()
@@ -192,8 +214,9 @@ fun RadarScreen(viewModel: RadarViewModel) {
                 isScanning = uiState.isScanning,
                 is3DMode = uiState.is3DMode && uiState.hasGyroscope,
                 hasGyroscope = uiState.hasGyroscope,
+                refreshRateHz = uiState.refreshRateHz,
                 onToggleScan = {
-                    if (!uiState.permissionState.isReadyForFullScan) {
+                    if (!uiState.permissionState.canScanAny) {
                         permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
                     } else {
                         viewModel.toggleScanning()
@@ -210,10 +233,21 @@ fun RadarScreen(viewModel: RadarViewModel) {
                 .fillMaxSize()
                 .padding(innerPadding)
                 .padding(horizontal = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Peringatan cepat bila izin / GPS belum aktif
-            if (!uiState.permissionState.isReadyForFullScan) {
+            // Banner cepat khusus Bluetooth bila izin BT belum lengkap atau BT mati
+            if (uiState.permissionState.isBluetoothSupported && !uiState.permissionState.canScanBle) {
+                BluetoothActionBanner(
+                    permissionState = uiState.permissionState,
+                    onRequestBtPermission = {
+                        permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
+                    },
+                    onEnableBluetooth = requestEnableBluetooth
+                )
+            }
+
+            // Peringatan cepat bila izin Wi-Fi / GPS belum aktif
+            if (!uiState.permissionState.canScanWifi) {
                 PermissionWarningBanner(
                     permissionState = uiState.permissionState,
                     onResolveClick = { viewModel.openPermissionDialog() }
@@ -239,19 +273,22 @@ fun RadarScreen(viewModel: RadarViewModel) {
                     TargetTrackerCard(
                         device = target,
                         windowSize = uiState.movingAverageWindow,
+                        refreshRateHz = uiState.refreshRateHz,
                         onResetPeak = { viewModel.resetSelectedPeakRssi() },
                         onClose = { viewModel.selectDevice(null) }
                     )
                 }
             }
 
-            // Filter Tab & Daftar Perangkat Ringkas
+            // Filter Tab & Tombol Cek Channel
             FilterTabRow(
                 selectedFilter = uiState.selectedFilter,
                 totalCount = uiState.devices.size,
                 wifiCount = uiState.devices.count { it.type == SignalType.WIFI },
                 bleCount = uiState.devices.count { it.type == SignalType.BLUETOOTH },
-                onSelectFilter = { viewModel.selectFilter(it) }
+                channelCount = uiState.wifiChannelSummaries.size,
+                onSelectFilter = { viewModel.selectFilter(it) },
+                onOpenChannelCheck = { showChannelSheet = true }
             )
 
             CompactDeviceList(
@@ -271,18 +308,39 @@ fun RadarScreen(viewModel: RadarViewModel) {
             onToggleAutoSensors = { viewModel.setAutoSensors(it) },
             onResetOrientation = { viewModel.resetManualOrientation() },
             onTiltSensitivityChange = { viewModel.updateTiltSensitivity(it) },
+            onRefreshRateChange = { viewModel.updateRefreshRateHz(it) },
             onTxPowerChange = { viewModel.updateTxPower(it) },
             onPathLossChange = { viewModel.updatePathLossExponent(it) },
             onMovingAverageChange = { viewModel.updateMovingAverageWindow(it) },
+            onRequestBluetoothPermissions = {
+                permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
+            },
+            onEnableBluetooth = requestEnableBluetooth,
             onRequestPermissions = {
                 permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
             },
+            onOpenBluetoothSettings = { openBluetoothSettings(context) },
             onOpenAppSettings = { openAppSettings(context) },
             onOpenLocationSettings = { openLocationSettings(context) },
             onOpenDeveloperSettings = { openDeveloperSettings(context) },
             onOpenFullAbout = {
                 showSettingsSheet = false
                 showAboutDialog = true
+            }
+        )
+    }
+
+    if (showChannelSheet) {
+        ChannelAnalyzerSheet(
+            uiState = uiState,
+            onDismiss = { showChannelSheet = false },
+            onRequestBtPermissions = {
+                permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
+            },
+            onEnableBluetooth = requestEnableBluetooth,
+            onSelectDevice = { deviceId ->
+                viewModel.selectDevice(deviceId)
+                showChannelSheet = false
             }
         )
     }
@@ -294,6 +352,14 @@ fun RadarScreen(viewModel: RadarViewModel) {
             onRequestPermissions = {
                 viewModel.dismissPermissionDialog()
                 permissionLauncher.launch(viewModel.getRequiredRuntimePermissions())
+            },
+            onRequestBtPermissions = {
+                viewModel.dismissPermissionDialog()
+                permissionLauncher.launch(viewModel.getBluetoothRuntimePermissions())
+            },
+            onEnableBluetooth = {
+                viewModel.dismissPermissionDialog()
+                requestEnableBluetooth()
             },
             onOpenAppSettings = { openAppSettings(context) },
             onOpenLocationSettings = { openLocationSettings(context) }
@@ -310,6 +376,7 @@ private fun CompactTopBar(
     isScanning: Boolean,
     is3DMode: Boolean,
     hasGyroscope: Boolean,
+    refreshRateHz: Int,
     onToggleScan: () -> Unit,
     onToggle3D: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -369,7 +436,11 @@ private fun CompactTopBar(
                                 .background(if (isScanning) ZoneGreen else Color(0xFF64748B))
                         )
                         Text(
-                            text = if (isScanning) "Pemindaian Aktif" else "Jeda (Ketuk Mulai)",
+                            text = if (isScanning) {
+                                "Aktif • ${refreshRateHz} Hz"
+                            } else {
+                                "Jeda (Ketuk Mulai)"
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = if (isScanning) ZoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
@@ -382,7 +453,6 @@ private fun CompactTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Tombol Toggle Mulai / Jeda
                 Surface(
                     onClick = onToggleScan,
                     shape = RoundedCornerShape(10.dp),
@@ -402,7 +472,6 @@ private fun CompactTopBar(
                     )
                 }
 
-                // Tombol Toggle Cepat 2D / 3D
                 Surface(
                     onClick = onToggle3D,
                     shape = RoundedCornerShape(10.dp),
@@ -432,7 +501,6 @@ private fun CompactTopBar(
                     }
                 }
 
-                // Tombol Pengaturan Collapsible
                 IconButton(
                     onClick = onOpenSettings,
                     modifier = Modifier.size(36.dp)
@@ -444,7 +512,6 @@ private fun CompactTopBar(
                     )
                 }
 
-                // Tombol Tentang
                 IconButton(
                     onClick = onOpenAbout,
                     modifier = Modifier.size(36.dp)
@@ -461,16 +528,72 @@ private fun CompactTopBar(
 }
 
 @Composable
+private fun BluetoothActionBanner(
+    permissionState: PermissionStatusState,
+    onRequestBtPermission: () -> Unit,
+    onEnableBluetooth: () -> Unit
+) {
+    val needsPermission = !permissionState.hasBluetoothPermission
+    val actionLabel = if (needsPermission) "Izinkan BT" else "Nyalakan BT"
+    val reason = if (needsPermission) {
+        "Izin Bluetooth (Scan & Connect) diperlukan agar perangkat BLE dapat terdeteksi."
+    } else {
+        "Bluetooth sedang mati. Nyalakan Bluetooth untuk memindai sinyal BLE sekitar."
+    }
+
+    Surface(
+        onClick = if (needsPermission) onRequestBtPermission else onEnableBluetooth,
+        shape = RoundedCornerShape(12.dp),
+        color = ZoneBlue.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, ZoneBlue.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.BluetoothSearching,
+                contentDescription = null,
+                tint = ZoneBlue,
+                modifier = Modifier.size(20.dp)
+            )
+            Text(
+                text = reason,
+                fontSize = 11.5.sp,
+                color = Color(0xFFE0F2FE),
+                modifier = Modifier.weight(1f)
+            )
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = ZoneBlue
+            ) {
+                Text(
+                    text = actionLabel,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF031525),
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun PermissionWarningBanner(
     permissionState: PermissionStatusState,
     onResolveClick: () -> Unit
 ) {
     val reason = when {
-        !permissionState.allPermissionsGranted ->
-            "Izin Lokasi, Bluetooth, atau Wi-Fi diperlukan untuk memindai sinyal sekitar."
+        !permissionState.hasLocationPermission || !permissionState.hasNearbyWifiPermission ->
+            "Izin Lokasi & Wi-Fi Sekitar diperlukan untuk memindai sinyal Wi-Fi."
         !permissionState.isLocationServiceEnabled ->
-            "Layanan Lokasi (GPS) mati. Android mewajibkan GPS aktif untuk scan Wi-Fi & BLE."
-        else -> "Persiapan izin diperlukan."
+            "Layanan Lokasi (GPS) mati. Android mewajibkan GPS aktif untuk scan Wi-Fi."
+        !permissionState.isWifiEnabled ->
+            "Wi-Fi sedang mati. Aktifkan Wi-Fi untuk melihat router & channel Wi-Fi."
+        else -> "Persiapan izin Wi-Fi diperlukan."
     }
 
     Surface(
@@ -481,7 +604,7 @@ private fun PermissionWarningBanner(
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
@@ -489,11 +612,11 @@ private fun PermissionWarningBanner(
                 imageVector = Icons.Rounded.Warning,
                 contentDescription = null,
                 tint = AlertRed,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(18.dp)
             )
             Text(
                 text = reason,
-                fontSize = 12.sp,
+                fontSize = 11.5.sp,
                 color = Color(0xFFFEE2E2),
                 modifier = Modifier.weight(1f)
             )
@@ -549,7 +672,6 @@ private fun SignalRadarCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Header status sensor radar
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -579,11 +701,11 @@ private fun SignalRadarCard(
 
                 Text(
                     text = if (!uiState.hasGyroscope) {
-                        "Gyroscope Tidak Tersedia — Mode 2D Aktif"
+                        "Mode 2D • ${uiState.refreshRateHz}Hz"
                     } else if (active3D) {
-                        "Mode 3D Gyroscope"
+                        "3D Gyro • ${uiState.refreshRateHz}Hz (${uiState.refreshIntervalMs}ms)"
                     } else {
-                        "Mode 2D Datar"
+                        "2D Datar • ${uiState.refreshRateHz}Hz (${uiState.refreshIntervalMs}ms)"
                     },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -591,11 +713,10 @@ private fun SignalRadarCard(
                 )
             }
 
-            // Canvas Radar 2D & 3D
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(236.dp)
+                    .height(228.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .background(
                         Brush.radialGradient(
@@ -645,7 +766,6 @@ private fun SignalRadarCard(
                         return baseOffset to elevatedOffset
                     }
 
-                    // 3 Zona Lingkaran Jarak (Kuning >5m, Biru 2-5m, Hijau <2m)
                     val zones = listOf(
                         Triple(1.0f, ZoneYellow, "5m+"),
                         Triple(0.66f, ZoneBlue, "5m"),
@@ -681,7 +801,6 @@ private fun SignalRadarCard(
                         )
                     }
 
-                    // Garis silang & kedalaman 3D
                     val dashEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f)
                     val (northBase, _) = projectPoint(0f, 1.0f)
                     val (southBase, _) = projectPoint(180f, 1.0f)
@@ -704,7 +823,6 @@ private fun SignalRadarCard(
                     )
 
                     if (active3D) {
-                        // Sumbu Z vertikal 3D di tengah radar
                         drawLine(
                             color = ZoneBlue.copy(alpha = 0.45f),
                             start = Offset(centerX, centerY),
@@ -714,7 +832,6 @@ private fun SignalRadarCard(
                         )
                     }
 
-                    // Label arah kompas U, T, S, B
                     val cardinals = listOf(
                         "U" to 0f,
                         "T" to 90f,
@@ -740,7 +857,6 @@ private fun SignalRadarCard(
                         )
                     }
 
-                    // Efek sapuan radar saat aktif
                     if (uiState.isScanning) {
                         val rx = maxRadius
                         val ry = maxRadius * tiltScaleY
@@ -760,14 +876,12 @@ private fun SignalRadarCard(
                         )
                     }
 
-                    // Titik pusat pengguna
                     drawCircle(
                         color = Color.White,
                         radius = 4.5.dp.toPx(),
                         center = Offset(centerX, centerY)
                     )
 
-                    // Plot seluruh perangkat yang terfilter
                     projectedDots.clear()
                     uiState.filteredDevices.take(45).forEach { device ->
                         val normalizedDist = when {
@@ -779,7 +893,6 @@ private fun SignalRadarCard(
                                 0.66f + ((device.estimatedDistanceMeters - 5.0f) / 25.0f).coerceIn(0f, 0.32f)
                         }.coerceIn(0.08f, 0.98f)
 
-                        // Pada Mode 3D, sinyal lebih kuat/dekat melayang lebih tinggi di sumbu Z
                         val elevation = if (active3D) {
                             ((1.0f - normalizedDist) * 44.dp.toPx() + 10.dp.toPx())
                         } else {
@@ -798,7 +911,6 @@ private fun SignalRadarCard(
                         val dotRadius = (if (isSelected) 7.5.dp.toPx() else 5.0.dp.toPx()) * depthScale
 
                         if (active3D) {
-                            // Bayangan di bidang dasar + garis elevasi Z
                             drawCircle(
                                 color = dotColor.copy(alpha = 0.25f),
                                 radius = dotRadius * 0.8f,
@@ -847,7 +959,6 @@ private fun SignalRadarCard(
                 }
             }
 
-            // Legenda 3 Zona Warna
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -860,8 +971,6 @@ private fun SignalRadarCard(
         }
     }
 }
-
-private val ZoneRedAccent = Color(0xFFF87171)
 
 @Composable
 private fun ZoneLegendDot(color: Color, label: String) {
@@ -887,19 +996,26 @@ private fun ZoneLegendDot(color: Color, label: String) {
 private fun TargetTrackerCard(
     device: TrackedSignalDevice,
     windowSize: Int,
+    refreshRateHz: Int,
     onResetPeak: () -> Unit,
     onClose: () -> Unit
 ) {
     val accentColor = zoneColor(device.zone)
     val trendText = when (device.trend) {
-        SignalTrend.MENDEKAT -> "🔥 MENDEKAT"
-        SignalTrend.MENJAUH -> "❄️ MENJAUH"
+        SignalTrend.MENDEKAT -> "MENDEKAT"
+        SignalTrend.MENJAUH -> "MENJAUH"
         SignalTrend.STABIL -> "Stabil"
     }
     val trendColor = when (device.trend) {
         SignalTrend.MENDEKAT -> ZoneGreen
         SignalTrend.MENJAUH -> ZoneBlue
         SignalTrend.STABIL -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    val channelMeta = if (device.type == SignalType.WIFI && device.frequencyMhz != null) {
+        "${device.bandLabel} (${device.frequencyMhz} MHz • ${device.channelWidthLabel})"
+    } else {
+        "${device.bandLabel} • ${device.channelWidthLabel}"
     }
 
     Card(
@@ -937,9 +1053,11 @@ private fun TargetTrackerCard(
                         )
                     }
                     Text(
-                        text = "${device.vendor} • ${device.bandLabel}",
-                        fontSize = 12.sp,
-                        color = if (device.isRandomizedMac) ZoneYellow else MaterialTheme.colorScheme.onSurfaceVariant
+                        text = "${device.vendor} • $channelMeta",
+                        fontSize = 11.5.sp,
+                        color = if (device.isRandomizedMac) ZoneYellow else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = device.macAddress,
@@ -971,14 +1089,20 @@ private fun TargetTrackerCard(
             ) {
                 Column {
                     Text(
-                        text = String.format(Locale.US, "%.1f m", device.estimatedDistanceMeters),
-                        fontSize = 26.sp,
+                        text = String.format(Locale.US, "%.2f m", device.estimatedDistanceMeters),
+                        fontSize = 24.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = accentColor
                     )
                     Text(
-                        text = "Moving Avg ($windowSize sampel)",
-                        fontSize = 11.sp,
+                        text = String.format(
+                            Locale.US,
+                            "Avg %.1f dBm (%d smp • %dHz)",
+                            device.smoothedRssi,
+                            windowSize,
+                            refreshRateHz
+                        ),
+                        fontSize = 10.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -990,7 +1114,7 @@ private fun TargetTrackerCard(
                 ) {
                     Text(
                         text = trendText,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = trendColor,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
@@ -1004,7 +1128,7 @@ private fun TargetTrackerCard(
                     ) {
                         Text(
                             text = "Peak: ${device.peakRssi} dBm",
-                            fontSize = 13.sp,
+                            fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -1018,7 +1142,7 @@ private fun TargetTrackerCard(
                         )
                     }
                     Text(
-                        text = "Saat ini: ${device.currentRssi} dBm",
+                        text = "Mentah: ${device.currentRssi} dBm",
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1034,16 +1158,21 @@ private fun FilterTabRow(
     totalCount: Int,
     wifiCount: Int,
     bleCount: Int,
-    onSelectFilter: (SignalFilter) -> Unit
+    channelCount: Int,
+    onSelectFilter: (SignalFilter) -> Unit,
+    onOpenChannelCheck: () -> Unit
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
         val tabs = listOf(
             Triple(SignalFilter.SEMUA, "Semua ($totalCount)", Icons.Rounded.SignalCellularAlt),
             Triple(SignalFilter.WIFI, "Wi-Fi ($wifiCount)", Icons.Rounded.Wifi),
-            Triple(SignalFilter.BLUETOOTH, "Bluetooth ($bleCount)", Icons.Rounded.Bluetooth)
+            Triple(SignalFilter.BLUETOOTH, "BLE ($bleCount)", Icons.Rounded.Bluetooth)
         )
 
         tabs.forEach { (filter, title, icon) ->
@@ -1081,6 +1210,35 @@ private fun FilterTabRow(
                 )
             )
         }
+
+        FilterChip(
+            selected = false,
+            onClick = onOpenChannelCheck,
+            label = {
+                Text(
+                    text = "Cek Channel ($channelCount)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Router,
+                    contentDescription = "Cek Channel Wi-Fi dan Bluetooth",
+                    modifier = Modifier.size(15.dp)
+                )
+            },
+            colors = FilterChipDefaults.filterChipColors(
+                containerColor = CardElevatedBg,
+                labelColor = ZoneGreen,
+                iconColor = ZoneGreen
+            ),
+            border = FilterChipDefaults.filterChipBorder(
+                enabled = true,
+                selected = false,
+                borderColor = ZoneGreen.copy(alpha = 0.45f)
+            )
+        )
     }
 }
 
@@ -1131,6 +1289,11 @@ private fun CompactDeviceList(
             items(devices, key = { it.id }) { device ->
                 val isSelected = device.id == selectedDeviceId
                 val zoneClr = zoneColor(device.zone)
+                val freqInfo = if (device.type == SignalType.WIFI && device.frequencyMhz != null) {
+                    " • ${device.frequencyMhz} MHz"
+                } else {
+                    ""
+                }
                 Surface(
                     onClick = { onSelectDevice(device.id) },
                     shape = RoundedCornerShape(14.dp),
@@ -1177,7 +1340,7 @@ private fun CompactDeviceList(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${device.vendor} • ${device.bandLabel}",
+                                text = "${device.vendor} • ${device.bandLabel}$freqInfo",
                                 fontSize = 11.sp,
                                 color = if (device.isRandomizedMac) {
                                     ZoneYellow
@@ -1197,7 +1360,7 @@ private fun CompactDeviceList(
                                 color = zoneClr
                             )
                             Text(
-                                text = "${device.smoothedRssi.toInt()} dBm",
+                                text = String.format(Locale.US, "Avg %.0f dBm", device.smoothedRssi),
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1217,20 +1380,26 @@ private fun CollapsibleSettingsSheet(
     onToggleAutoSensors: (Boolean) -> Unit,
     onResetOrientation: () -> Unit,
     onTiltSensitivityChange: (Float) -> Unit,
+    onRefreshRateChange: (Int) -> Unit,
     onTxPowerChange: (Float) -> Unit,
     onPathLossChange: (Float) -> Unit,
     onMovingAverageChange: (Int) -> Unit,
+    onRequestBluetoothPermissions: () -> Unit,
+    onEnableBluetooth: () -> Unit,
     onRequestPermissions: () -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onOpenLocationSettings: () -> Unit,
     onOpenDeveloperSettings: () -> Unit,
     onOpenFullAbout: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var expandSensors by remember { mutableStateOf(true) }
-    var expandCalibration by remember { mutableStateOf(false) }
-    var expandPermissions by remember { mutableStateOf(false) }
+    var expandSensors by remember { mutableStateOf(false) }
+    var expandCalibration by remember { mutableStateOf(true) }
+    var expandPermissions by remember { mutableStateOf(true) }
     var expandAbout by remember { mutableStateOf(false) }
+
+    val previewDevice = uiState.selectedDevice ?: uiState.devices.firstOrNull()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1247,19 +1416,326 @@ private fun CollapsibleSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Pengaturan Lanjutan",
+                text = "Pengaturan & Kalibrasi Real-Time",
                 style = MaterialTheme.typography.titleLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Ketuk setiap bagian untuk membuka atau menutup pengaturan teknis.",
+                text = "Atur refresh rate, moving average, kalibrasi jarak, dan izin Bluetooth secara langsung.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // Bagian Collapsible 1 — Sensor Kompas, Magnetometer & Gyroscope
+            // Bagian 1 — Kalibrasi Real-Time: Refresh Rate, Moving Avg & Jarak
             CollapsibleSectionCard(
-                title = "1. Sensor Kompas, Magnetometer & Gyroscope",
+                title = "1. Refresh Rate, Moving Avg & Jarak Real-Time",
+                subtitle = "${uiState.refreshRateHz} Hz (${uiState.refreshIntervalMs}ms) • Avg ${uiState.movingAverageWindow} • Tx ${uiState.txPowerDbm.toInt()} dBm",
+                icon = Icons.Rounded.Speed,
+                expanded = expandCalibration,
+                onToggle = { expandCalibration = !expandCalibration }
+            ) {
+                // Live Monitor Real-Time langsung di dalam pengaturan
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CardElevatedBg,
+                    border = BorderStroke(1.dp, ZoneBlue.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (previewDevice != null) {
+                                    "Monitor Live: ${previewDevice.name}"
+                                } else {
+                                    "Monitor Live (Menunggu Sinyal)"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ZoneBlue,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "${uiState.refreshRateHz} Hz",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = ZoneGreen
+                            )
+                        }
+
+                        if (previewDevice != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text("RSSI Mentah", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text("${previewDevice.currentRssi} dBm", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("Moving Avg", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        String.format(Locale.US, "%.1f dBm", previewDevice.smoothedRssi),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ZoneBlue
+                                    )
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text("Jarak Real-Time", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        String.format(Locale.US, "%.2f m", previewDevice.estimatedDistanceMeters),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = zoneColor(previewDevice.zone)
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = "Mulai pemindaian atau pilih perangkat di radar untuk melihat perhitungan moving average & jarak berubah secara real-time.",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Refresh Rate Real-Time: ${uiState.refreshRateHz} Hz (setiap ${uiState.refreshIntervalMs} ms)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ZoneGreen
+                )
+                Slider(
+                    value = uiState.refreshRateHz.toFloat(),
+                    onValueChange = { onRefreshRateChange(it.toInt()) },
+                    valueRange = 1f..20f,
+                    steps = 18,
+                    colors = SliderDefaults.colors(thumbColor = ZoneGreen, activeTrackColor = ZoneGreen)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(1, 4, 10, 20).forEach { presetHz ->
+                        val active = uiState.refreshRateHz == presetHz
+                        Surface(
+                            onClick = { onRefreshRateChange(presetHz) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (active) ZoneGreen.copy(alpha = 0.2f) else CardElevatedBg,
+                            border = BorderStroke(1.dp, if (active) ZoneGreen else CardBorder),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "${presetHz}Hz",
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (active) ZoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    text = "Jendela Moving Average: ${uiState.movingAverageWindow} sampel terakhir",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = uiState.movingAverageWindow.toFloat(),
+                    onValueChange = { onMovingAverageChange(it.toInt()) },
+                    valueRange = 3f..15f,
+                    steps = 11,
+                    colors = SliderDefaults.colors(thumbColor = ZoneGreen, activeTrackColor = ZoneGreen)
+                )
+
+                Text(
+                    text = "TxPower Referensi Jarak 1m: ${uiState.txPowerDbm.toInt()} dBm",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = uiState.txPowerDbm,
+                    onValueChange = onTxPowerChange,
+                    valueRange = -75f..-45f,
+                    colors = SliderDefaults.colors(thumbColor = ZoneBlue, activeTrackColor = ZoneBlue)
+                )
+
+                Text(
+                    text = String.format(Locale.US, "Konstanta Path Loss Jarak (n): %.2f", uiState.pathLossExponent),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Slider(
+                    value = uiState.pathLossExponent,
+                    onValueChange = onPathLossChange,
+                    valueRange = 1.8f..4.0f,
+                    colors = SliderDefaults.colors(thumbColor = ZoneBlue, activeTrackColor = ZoneBlue)
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = ZoneYellow.copy(alpha = 0.1f),
+                    border = BorderStroke(1.dp, ZoneYellow.copy(alpha = 0.35f))
+                ) {
+                    Text(
+                        text = "Catatan Wi-Fi Scan Throttling Android: Sejak Android 9+, pembaruan scan Wi-Fi dibatasi 4x per 2 menit oleh sistem, sedangkan BLE berjalan terus-menerus mengikuti Refresh Rate di atas. Anda dapat mematikan pembatasan Wi-Fi di Opsi Pengembang.",
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = Color(0xFFFEF08A),
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            // Bagian 2 — Izin Bluetooth, Sistem & Pintasan Setelan
+            CollapsibleSectionCard(
+                title = "2. Izin Bluetooth, Wi-Fi & Pintasan Setelan",
+                subtitle = if (uiState.permissionState.isReadyForFullScan) {
+                    "Bluetooth & Wi-Fi Siap Penuh"
+                } else if (!uiState.permissionState.canScanBle) {
+                    "Bluetooth Perlu Izin / Diaktifkan"
+                } else {
+                    "Perlu Tindakan Izin / Lokasi"
+                },
+                icon = Icons.Rounded.Security,
+                expanded = expandPermissions,
+                onToggle = { expandPermissions = !expandPermissions }
+            ) {
+                StatusRow(
+                    label = "Izin Bluetooth Scan (BLE)",
+                    value = if (uiState.permissionState.hasBluetoothScanPermission) "Diizinkan" else "Ditolak",
+                    valueColor = if (uiState.permissionState.hasBluetoothScanPermission) ZoneGreen else AlertRed
+                )
+                StatusRow(
+                    label = "Izin Bluetooth Connect",
+                    value = if (uiState.permissionState.hasBluetoothConnectPermission) "Diizinkan" else "Ditolak",
+                    valueColor = if (uiState.permissionState.hasBluetoothConnectPermission) ZoneGreen else AlertRed
+                )
+                StatusRow(
+                    label = "Adaptor Bluetooth",
+                    value = if (!uiState.permissionState.isBluetoothSupported) {
+                        "Tidak Didukung"
+                    } else if (uiState.permissionState.isBluetoothEnabled) {
+                        "Aktif (ON)"
+                    } else {
+                        "Mati (OFF)"
+                    },
+                    valueColor = if (uiState.permissionState.isBluetoothEnabled) ZoneGreen else ZoneYellow
+                )
+                StatusRow(
+                    label = "Status BLE Scanner",
+                    value = "${uiState.blePacketCount} paket",
+                    valueColor = if (uiState.blePacketCount > 0) ZoneGreen else ZoneBlue
+                )
+                Text(
+                    text = uiState.bleStatusMessage,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(color = CardBorder)
+
+                StatusRow(
+                    label = "Izin Lokasi Presisi",
+                    value = if (uiState.permissionState.hasLocationPermission) "Diizinkan" else "Ditolak",
+                    valueColor = if (uiState.permissionState.hasLocationPermission) ZoneGreen else AlertRed
+                )
+                StatusRow(
+                    label = "Izin Wi-Fi Sekitar",
+                    value = if (uiState.permissionState.hasNearbyWifiPermission) "Diizinkan" else "Ditolak",
+                    valueColor = if (uiState.permissionState.hasNearbyWifiPermission) ZoneGreen else AlertRed
+                )
+                StatusRow(
+                    label = "Layanan Lokasi (GPS)",
+                    value = if (uiState.permissionState.isLocationServiceEnabled) "Aktif" else "Mati",
+                    valueColor = if (uiState.permissionState.isLocationServiceEnabled) ZoneGreen else AlertRed
+                )
+
+                if (!uiState.permissionState.hasBluetoothPermission) {
+                    Button(
+                        onClick = onRequestBluetoothPermissions,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bluetooth,
+                            contentDescription = null,
+                            tint = Color(0xFF031525),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Izinkan Bluetooth Sekarang", color = Color(0xFF031525), fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (uiState.permissionState.isBluetoothSupported && !uiState.permissionState.isBluetoothEnabled) {
+                    Button(
+                        onClick = onEnableBluetooth,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZoneGreen),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SettingsBluetooth,
+                            contentDescription = null,
+                            tint = Color(0xFF03210E),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Nyalakan Bluetooth", color = Color(0xFF03210E), fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (!uiState.permissionState.allPermissionsGranted) {
+                    OutlinedButton(
+                        onClick = onRequestPermissions,
+                        border = BorderStroke(1.dp, ZoneBlue.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Minta Semua Izin Runtime", color = ZoneBlue, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                ShortcutButton(
+                    icon = Icons.Rounded.SettingsBluetooth,
+                    label = "Buka Setelan Bluetooth",
+                    onClick = onOpenBluetoothSettings
+                )
+                ShortcutButton(
+                    icon = Icons.Rounded.Settings,
+                    label = "Buka Setelan Aplikasi (Izin)",
+                    onClick = onOpenAppSettings
+                )
+                ShortcutButton(
+                    icon = Icons.Rounded.LocationOn,
+                    label = "Buka Setelan Lokasi (GPS)",
+                    onClick = onOpenLocationSettings
+                )
+                ShortcutButton(
+                    icon = Icons.Rounded.DeveloperMode,
+                    label = "Buka Setelan Pengembang",
+                    onClick = onOpenDeveloperSettings
+                )
+            }
+
+            // Bagian 3 — Sensor Kompas, Magnetometer & Gyroscope
+            CollapsibleSectionCard(
+                title = "3. Sensor Kompas, Magnetometer & Gyroscope",
                 subtitle = if (uiState.useAutoSensors) "Mode Otomatis Aktif" else "Mode Geser Manual",
                 icon = Icons.Rounded.Sensors,
                 expanded = expandSensors,
@@ -1353,127 +1829,7 @@ private fun CollapsibleSettingsSheet(
                 )
             }
 
-            // Bagian Collapsible 2 — Kalibrasi Jarak & Filter Sinyal
-            CollapsibleSectionCard(
-                title = "2. Kalibrasi Jarak & Filter Sinyal",
-                subtitle = "TxPower ${uiState.txPowerDbm.toInt()} dBm • Avg ${uiState.movingAverageWindow} sampel",
-                icon = Icons.Rounded.Tune,
-                expanded = expandCalibration,
-                onToggle = { expandCalibration = !expandCalibration }
-            ) {
-                Text(
-                    text = "TxPower Referensi 1m: ${uiState.txPowerDbm.toInt()} dBm",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Slider(
-                    value = uiState.txPowerDbm,
-                    onValueChange = onTxPowerChange,
-                    valueRange = -75f..-45f,
-                    colors = SliderDefaults.colors(thumbColor = ZoneBlue, activeTrackColor = ZoneBlue)
-                )
-
-                Text(
-                    text = String.format(Locale.US, "Konstanta Path Loss (n): %.2f", uiState.pathLossExponent),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Slider(
-                    value = uiState.pathLossExponent,
-                    onValueChange = onPathLossChange,
-                    valueRange = 1.8f..4.0f,
-                    colors = SliderDefaults.colors(thumbColor = ZoneBlue, activeTrackColor = ZoneBlue)
-                )
-
-                Text(
-                    text = "Sampel Moving Average: ${uiState.movingAverageWindow} sampel terakhir",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Slider(
-                    value = uiState.movingAverageWindow.toFloat(),
-                    onValueChange = { onMovingAverageChange(it.toInt()) },
-                    valueRange = 3f..15f,
-                    steps = 11,
-                    colors = SliderDefaults.colors(thumbColor = ZoneGreen, activeTrackColor = ZoneGreen)
-                )
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = ZoneYellow.copy(alpha = 0.1f),
-                    border = BorderStroke(1.dp, ZoneYellow.copy(alpha = 0.35f))
-                ) {
-                    Text(
-                        text = "Catatan Wi-Fi Scan Throttling Android: Sejak Android 9+, sistem membatasi pemindaian Wi-Fi aplikasi maksimal 4 kali setiap 2 menit. Jika pembaruan Wi-Fi terasa jeda, itu adalah pembatasan sistem Android (bukan bug). Anda dapat menonaktifkan 'Pembatasan pemindaian Wi-Fi' di Opsi Pengembang.",
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = Color(0xFFFEF08A),
-                        modifier = Modifier.padding(10.dp)
-                    )
-                }
-            }
-
-            // Bagian Collapsible 3 — Izin Sistem & Pintasan Setelan
-            CollapsibleSectionCard(
-                title = "3. Izin Sistem & Pintasan Setelan",
-                subtitle = if (uiState.permissionState.isReadyForFullScan) {
-                    "Semua Izin Aktif"
-                } else {
-                    "Perlu Tindakan Izin / Lokasi"
-                },
-                icon = Icons.Rounded.Security,
-                expanded = expandPermissions,
-                onToggle = { expandPermissions = !expandPermissions }
-            ) {
-                StatusRow(
-                    label = "Izin Lokasi Presisi",
-                    value = if (uiState.permissionState.hasLocationPermission) "Diizinkan" else "Ditolak",
-                    valueColor = if (uiState.permissionState.hasLocationPermission) ZoneGreen else AlertRed
-                )
-                StatusRow(
-                    label = "Izin Bluetooth (BLE)",
-                    value = if (uiState.permissionState.hasBluetoothPermission) "Diizinkan" else "Ditolak",
-                    valueColor = if (uiState.permissionState.hasBluetoothPermission) ZoneGreen else AlertRed
-                )
-                StatusRow(
-                    label = "Izin Wi-Fi Sekitar",
-                    value = if (uiState.permissionState.hasNearbyWifiPermission) "Diizinkan" else "Ditolak",
-                    valueColor = if (uiState.permissionState.hasNearbyWifiPermission) ZoneGreen else AlertRed
-                )
-                StatusRow(
-                    label = "Layanan Lokasi (GPS)",
-                    value = if (uiState.permissionState.isLocationServiceEnabled) "Aktif" else "Mati",
-                    valueColor = if (uiState.permissionState.isLocationServiceEnabled) ZoneGreen else AlertRed
-                )
-
-                if (!uiState.permissionState.allPermissionsGranted) {
-                    Button(
-                        onClick = onRequestPermissions,
-                        colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Minta Izin Runtime", color = Color(0xFF031525), fontWeight = FontWeight.Bold)
-                    }
-                }
-
-                ShortcutButton(
-                    icon = Icons.Rounded.Settings,
-                    label = "Buka Setelan Aplikasi",
-                    onClick = onOpenAppSettings
-                )
-                ShortcutButton(
-                    icon = Icons.Rounded.LocationOn,
-                    label = "Buka Setelan Lokasi",
-                    onClick = onOpenLocationSettings
-                )
-                ShortcutButton(
-                    icon = Icons.Rounded.DeveloperMode,
-                    label = "Buka Setelan Pengembang",
-                    onClick = onOpenDeveloperSettings
-                )
-            }
-
-            // Bagian Collapsible 4 — Tentang Aplikasi
+            // Bagian 4 — Tentang Aplikasi
             CollapsibleSectionCard(
                 title = "4. Tentang Aplikasi",
                 subtitle = "Versi ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) • harissabtulibur",
@@ -1489,7 +1845,7 @@ private fun CollapsibleSettingsSheet(
                 )
                 StatusRow(label = "Author", value = "harissabtulibur", valueColor = ZoneGreen)
                 Text(
-                    text = "Radar sinyal Wi-Fi & Bluetooth Low Energy (BLE) real-time dengan visualisasi 2D/3D berbasis gyroscope dan magnetometer, estimasi jarak Moving Average RSSI, indikator mendekat/menjauh, serta deteksi vendor & privasi MAC Address.",
+                    text = "Radar sinyal Wi-Fi & Bluetooth Low Energy (BLE) real-time dengan pengaturan refresh rate, moving average, kalibrasi jarak, pemeriksa channel Wi-Fi/BLE, serta deteksi vendor & MAC Acak.",
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1500,6 +1856,297 @@ private fun CollapsibleSettingsSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Tampilkan Dialog Tentang", color = ZoneBlue, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChannelAnalyzerSheet(
+    uiState: RadarUiState,
+    onDismiss: () -> Unit,
+    onRequestBtPermissions: () -> Unit,
+    onEnableBluetooth: () -> Unit,
+    onSelectDevice: (String) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val bleDevices = uiState.devices.filter { it.type == SignalType.BLUETOOTH }
+    val wifiChannels = uiState.wifiChannelSummaries
+
+    val recommended24Channel = remember(wifiChannels) {
+        val counts24 = mapOf(
+            1 to wifiChannels.filter { it.band == "2.4 GHz" && it.channelNumber in 1..3 }.sumOf { it.deviceCount },
+            6 to wifiChannels.filter { it.band == "2.4 GHz" && it.channelNumber in 4..8 }.sumOf { it.deviceCount },
+            11 to wifiChannels.filter { it.band == "2.4 GHz" && it.channelNumber in 9..14 }.sumOf { it.deviceCount }
+        )
+        counts24.minByOrNull { it.value }?.key ?: 1
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = Color(0xFF0A1120),
+        contentColor = MaterialTheme.colorScheme.onSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        text = "Pemeriksa Channel Wi-Fi & BLE",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                    Text(
+                        text = "Cek kepadatan channel Wi-Fi dan status radio Bluetooth LE",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Tutup")
+                }
+            }
+
+            // Bagian Bluetooth LE Channel & Izin
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = CardBg),
+                border = BorderStroke(1.dp, CardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Bluetooth,
+                            contentDescription = null,
+                            tint = ZoneBlue,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Channel & Status Bluetooth LE",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    StatusRow(
+                        label = "Izin Bluetooth (Scan & Connect)",
+                        value = if (uiState.permissionState.hasBluetoothPermission) "Aktif" else "Belum Diizinkan",
+                        valueColor = if (uiState.permissionState.hasBluetoothPermission) ZoneGreen else AlertRed
+                    )
+                    StatusRow(
+                        label = "Adaptor Bluetooth",
+                        value = if (uiState.permissionState.isBluetoothEnabled) "Menyala" else "Mati",
+                        valueColor = if (uiState.permissionState.isBluetoothEnabled) ZoneGreen else ZoneYellow
+                    )
+                    StatusRow(
+                        label = "Channel Advertising BLE",
+                        value = "Ch 37 (2402) • Ch 38 (2426) • Ch 39 (2480 MHz)",
+                        valueColor = ZoneBlue
+                    )
+                    StatusRow(
+                        label = "Perangkat / Paket BLE",
+                        value = "${bleDevices.size} perangkat • ${uiState.blePacketCount} paket",
+                        valueColor = if (bleDevices.isNotEmpty()) ZoneGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = uiState.bleStatusMessage,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (!uiState.permissionState.hasBluetoothPermission) {
+                        Button(
+                            onClick = onRequestBtPermissions,
+                            colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Izinkan Bluetooth Sekarang", color = Color(0xFF031525), fontWeight = FontWeight.Bold)
+                        }
+                    } else if (!uiState.permissionState.isBluetoothEnabled) {
+                        Button(
+                            onClick = onEnableBluetooth,
+                            colors = ButtonDefaults.buttonColors(containerColor = ZoneGreen),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Nyalakan Bluetooth", color = Color(0xFF03210E), fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    if (bleDevices.isNotEmpty()) {
+                        HorizontalDivider(color = CardBorder)
+                        bleDevices.take(8).forEach { ble ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onSelectDevice(ble.id) }
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = ble.name,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${ble.vendor} • ${ble.channelWidthLabel}",
+                                        fontSize = 10.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = "${ble.currentRssi} dBm",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = zoneColor(ble.zone)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bagian Channel Wi-Fi
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = CardBg),
+                border = BorderStroke(1.dp, CardBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Wifi,
+                                contentDescription = null,
+                                tint = ZoneGreen,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "Channel Wi-Fi Terdeteksi",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (wifiChannels.any { it.band == "2.4 GHz" }) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = ZoneGreen.copy(alpha = 0.15f),
+                                border = BorderStroke(1.dp, ZoneGreen.copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = "Saran 2.4G: Ch $recommended24Channel",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ZoneGreen,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    if (wifiChannels.isEmpty()) {
+                        Text(
+                            text = "Belum ada channel Wi-Fi terdeteksi. Pastikan Wi-Fi & GPS aktif lalu mulai pemindaian.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        wifiChannels.forEach { info ->
+                            val congestionRatio = (info.deviceCount / 5f).coerceIn(0.15f, 1f)
+                            val congestionColor = when {
+                                info.deviceCount <= 1 -> ZoneGreen
+                                info.deviceCount <= 3 -> ZoneBlue
+                                else -> ZoneYellow
+                            }
+                            val congestionLabel = when {
+                                info.deviceCount <= 1 -> "Sepi"
+                                info.deviceCount <= 3 -> "Normal"
+                                else -> "Padat"
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = CardElevatedBg,
+                                border = BorderStroke(1.dp, CardBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Ch ${info.channelNumber} • ${info.band} (${info.frequencyMhz} MHz • ${info.widthLabel})",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "$congestionLabel (${info.deviceCount} AP)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = congestionColor
+                                        )
+                                    }
+                                    LinearProgressIndicator(
+                                        progress = { congestionRatio },
+                                        color = congestionColor,
+                                        trackColor = Color(0xFF1E293B),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(5.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                    )
+                                    Text(
+                                        text = "Terkuat: ${info.strongestRssi} dBm • ${info.deviceNames.joinToString(", ")}",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1595,7 +2242,8 @@ private fun StatusRow(
         Text(
             text = label,
             fontSize = 12.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
         )
         Text(
             text = value,
@@ -1638,6 +2286,8 @@ private fun PermissionRequiredDialog(
     permissionState: PermissionStatusState,
     onDismiss: () -> Unit,
     onRequestPermissions: () -> Unit,
+    onRequestBtPermissions: () -> Unit,
+    onEnableBluetooth: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onOpenLocationSettings: () -> Unit
 ) {
@@ -1654,19 +2304,21 @@ private fun PermissionRequiredDialog(
         },
         title = {
             Text(
-                text = "Izin & Lokasi Diperlukan",
+                text = "Izin Bluetooth, Wi-Fi & Lokasi",
                 fontWeight = FontWeight.Bold
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 Text(
-                    text = "Pelacak Sinyal Sekitar membutuhkan izin berikut agar pemindaian Wi-Fi dan Bluetooth BLE dapat berjalan:",
-                    fontSize = 13.sp,
+                    text = "Pastikan seluruh izin dan radio di bawah ini aktif agar pemindaian Bluetooth BLE dan Wi-Fi berjalan:",
+                    fontSize = 12.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                PermissionChecklistItem("Izin Bluetooth Scan (BLE)", permissionState.hasBluetoothScanPermission)
+                PermissionChecklistItem("Izin Bluetooth Connect", permissionState.hasBluetoothConnectPermission)
+                PermissionChecklistItem("Adaptor Bluetooth Aktif", permissionState.isBluetoothEnabled)
                 PermissionChecklistItem("Izin Lokasi Presisi", permissionState.hasLocationPermission)
-                PermissionChecklistItem("Izin Bluetooth Terdekat", permissionState.hasBluetoothPermission)
                 PermissionChecklistItem("Izin Perangkat Wi-Fi Sekitar", permissionState.hasNearbyWifiPermission)
                 PermissionChecklistItem("Layanan Lokasi (GPS) Aktif", permissionState.isLocationServiceEnabled)
             }
@@ -1676,17 +2328,40 @@ private fun PermissionRequiredDialog(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Button(
+                if (!permissionState.hasBluetoothPermission) {
+                    Button(
+                        onClick = onRequestBtPermissions,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Izinkan Bluetooth Sekarang",
+                            color = Color(0xFF031525),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else if (permissionState.isBluetoothSupported && !permissionState.isBluetoothEnabled) {
+                    Button(
+                        onClick = onEnableBluetooth,
+                        colors = ButtonDefaults.buttonColors(containerColor = ZoneGreen),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Nyalakan Bluetooth",
+                            color = Color(0xFF03210E),
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                OutlinedButton(
                     onClick = onOpenAppSettings,
-                    colors = ButtonDefaults.buttonColors(containerColor = ZoneBlue),
+                    border = BorderStroke(1.dp, ZoneBlue.copy(alpha = 0.6f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Buka Setelan Aplikasi",
-                        color = Color(0xFF031525),
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text("Buka Setelan Aplikasi", color = ZoneBlue, fontWeight = FontWeight.SemiBold)
                 }
+
                 if (!permissionState.isLocationServiceEnabled) {
                     OutlinedButton(
                         onClick = onOpenLocationSettings,
@@ -1703,12 +2378,13 @@ private fun PermissionRequiredDialog(
                         Text("Buka Setelan Lokasi", color = ZoneYellow)
                     }
                 }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     TextButton(onClick = onRequestPermissions) {
-                        Text("Minta Izin Lagi", color = ZoneGreen)
+                        Text("Minta Semua Izin", color = ZoneGreen)
                     }
                     TextButton(onClick = onDismiss) {
                         Text("Nanti", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1792,7 +2468,7 @@ private fun AboutAppDialog(onDismiss: () -> Unit) {
                 }
 
                 Text(
-                    text = "Aplikasi radar sinyal Wi-Fi & Bluetooth Low Energy (BLE) dengan tampilan 2D/3D interaktif menggunakan sensor gyroscope dan magnetometer. Dilengkapi estimasi jarak berbasis Moving Average RSSI, indikator tren mendekat/menjauh, Peak RSSI, serta deteksi vendor perangkat dan MAC Acak (privasi HP).",
+                    text = "Aplikasi radar sinyal Wi-Fi & Bluetooth Low Energy (BLE) dengan tampilan 2D/3D interaktif menggunakan sensor gyroscope dan magnetometer. Dilengkapi pengaturan refresh rate real-time, estimasi jarak Moving Average RSSI, pemeriksa channel Wi-Fi/BLE, Peak RSSI, serta deteksi vendor & MAC Acak.",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1815,6 +2491,29 @@ private fun zoneColor(zone: DistanceZone): Color {
         DistanceZone.SANGAT_DEKAT -> ZoneGreen
         DistanceZone.DEKAT -> ZoneBlue
         DistanceZone.JAUH -> ZoneYellow
+    }
+}
+
+@SuppressLint("MissingPermission")
+private fun launchBluetoothEnablePrompt(
+    context: Context,
+    launchIntent: (Intent) -> Unit
+) {
+    try {
+        launchIntent(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+    } catch (_: Exception) {
+        openBluetoothSettings(context)
+    }
+}
+
+private fun openBluetoothSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        openAppSettings(context)
     }
 }
 

@@ -4,9 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
@@ -68,6 +70,16 @@ enum class MagnetometerAccuracy {
     TIDAK_TERSEDIA
 }
 
+data class ChannelUsageInfo(
+    val band: String,
+    val channelNumber: Int,
+    val frequencyMhz: Int,
+    val widthLabel: String,
+    val deviceCount: Int,
+    val strongestRssi: Int,
+    val deviceNames: List<String>
+)
+
 data class TrackedSignalDevice(
     val id: String,
     val name: String,
@@ -76,6 +88,9 @@ data class TrackedSignalDevice(
     val vendor: String,
     val isRandomizedMac: Boolean,
     val bandLabel: String,
+    val channelNumber: Int?,
+    val frequencyMhz: Int?,
+    val channelWidthLabel: String,
     val currentRssi: Int,
     val smoothedRssi: Float,
     val peakRssi: Int,
@@ -89,17 +104,32 @@ data class TrackedSignalDevice(
 
 data class PermissionStatusState(
     val hasLocationPermission: Boolean = false,
-    val hasBluetoothPermission: Boolean = false,
+    val hasCoarseLocationPermission: Boolean = false,
+    val hasBluetoothScanPermission: Boolean = false,
+    val hasBluetoothConnectPermission: Boolean = false,
     val hasNearbyWifiPermission: Boolean = false,
     val isLocationServiceEnabled: Boolean = false,
+    val isBluetoothSupported: Boolean = true,
     val isBluetoothEnabled: Boolean = false,
     val isWifiEnabled: Boolean = false
 ) {
+    val hasBluetoothPermission: Boolean
+        get() = hasBluetoothScanPermission && hasBluetoothConnectPermission
+
     val allPermissionsGranted: Boolean
         get() = hasLocationPermission && hasBluetoothPermission && hasNearbyWifiPermission
 
+    val canScanBle: Boolean
+        get() = isBluetoothSupported && hasBluetoothPermission && isBluetoothEnabled
+
+    val canScanWifi: Boolean
+        get() = hasLocationPermission && hasNearbyWifiPermission && isLocationServiceEnabled && isWifiEnabled
+
+    val canScanAny: Boolean
+        get() = canScanBle || canScanWifi
+
     val isReadyForFullScan: Boolean
-        get() = allPermissionsGranted && isLocationServiceEnabled
+        get() = canScanBle && canScanWifi
 }
 
 data class RadarUiState(
@@ -116,13 +146,22 @@ data class RadarUiState(
     val txPowerDbm: Float = -59f,
     val pathLossExponent: Float = 2.2f,
     val movingAverageWindow: Int = 5,
+    val refreshRateHz: Int = 4,
     val selectedFilter: SignalFilter = SignalFilter.SEMUA,
     val devices: List<TrackedSignalDevice> = emptyList(),
+    val wifiChannelSummaries: List<ChannelUsageInfo> = emptyList(),
     val selectedDeviceId: String? = null,
     val permissionState: PermissionStatusState = PermissionStatusState(),
     val showPermissionDialog: Boolean = false,
-    val lastWifiUpdateMillis: Long = 0L
+    val lastWifiUpdateMillis: Long = 0L,
+    val lastBleUpdateMillis: Long = 0L,
+    val lastPublishMillis: Long = 0L,
+    val blePacketCount: Long = 0L,
+    val bleStatusMessage: String = "Siap memindai BLE"
 ) {
+    val refreshIntervalMs: Long
+        get() = (1000L / refreshRateHz.coerceIn(1, 20))
+
     val selectedDevice: TrackedSignalDevice?
         get() = devices.firstOrNull { it.id == selectedDeviceId }
 
@@ -142,6 +181,9 @@ private data class InternalDeviceRecord(
     val vendor: String,
     val isRandomizedMac: Boolean,
     val bandLabel: String,
+    val channelNumber: Int?,
+    val frequencyMhz: Int?,
+    val channelWidthLabel: String,
     val rssiHistory: ArrayDeque<Int>,
     var peakRssi: Int,
     val bearingDegrees: Float,
@@ -153,14 +195,15 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     private val appContext: Context = application.applicationContext
     private val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-    private val bluetoothAdapter: BluetoothAdapter? =
-        (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
     private var bleScanner: BluetoothLeScanner? = null
     private var isBleScanning = false
     private var isWifiReceiverRegistered = false
+    private var isRadioStateReceiverRegistered = false
     private var wifiLoopJob: Job? = null
+    private var realtimePublishJob: Job? = null
     private var cleanupLoopJob: Job? = null
+    private var blePacketCounter: Long = 0L
 
     private val accelerometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private val magnetometerSensor = sensorManager.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
@@ -202,6 +245,29 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         }
     }
 
+    private val radioStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            if (action == BluetoothAdapter.ACTION_STATE_CHANGED ||
+                action == WifiManager.WIFI_STATE_CHANGED_ACTION ||
+                action == LocationManager.PROVIDERS_CHANGED_ACTION
+            ) {
+                refreshSystemStatus(autoStartIfReady = false)
+                if (_uiState.value.isScanning) {
+                    val status = _uiState.value.permissionState
+                    if (status.canScanBle && !isBleScanning) {
+                        startBleScan()
+                    } else if (!status.canScanBle && isBleScanning) {
+                        stopBleScan()
+                    }
+                    if (status.canScanWifi && wifiLoopJob?.isActive != true) {
+                        startWifiScanning()
+                    }
+                }
+            }
+        }
+    }
+
     private val bleScanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             processBleResult(result)
@@ -212,18 +278,44 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         }
 
         override fun onScanFailed(errorCode: Int) {
+            if (errorCode == SCAN_FAILED_ALREADY_STARTED) {
+                isBleScanning = true
+                _uiState.update { it.copy(bleStatusMessage = "Pemindaian BLE aktif") }
+                return
+            }
             isBleScanning = false
+            val reason = when (errorCode) {
+                SCAN_FAILED_APPLICATION_REGISTRATION_FAILED ->
+                    "Gagal mendaftar pemindai BLE (coba matikan/nyalakan Bluetooth)"
+                SCAN_FAILED_INTERNAL_ERROR ->
+                    "Kesalahan internal adaptor Bluetooth"
+                SCAN_FAILED_FEATURE_UNSUPPORTED ->
+                    "Fitur BLE Scan tidak didukung perangkat ini"
+                5 -> "Terlalu banyak pemindaian BLE bersamaan di sistem"
+                6 -> "Pemindaian BLE terlalu sering — jeda sebentar"
+                else -> "Pemindaian BLE gagal (kode $errorCode)"
+            }
+            _uiState.update { it.copy(bleStatusMessage = reason) }
         }
     }
 
     init {
+        registerRadioStateReceiver()
         refreshSystemStatus()
         registerSensors()
         startCleanupLoop()
+        startRealtimePublishLoop()
+    }
+
+    private fun getBluetoothAdapter(): BluetoothAdapter? {
+        return (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     }
 
     fun getRequiredRuntimePermissions(): Array<String> {
-        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        val perms = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             perms.add(Manifest.permission.BLUETOOTH_SCAN)
             perms.add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -234,23 +326,47 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         return perms.toTypedArray()
     }
 
+    fun getBluetoothRuntimePermissions(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        }
+    }
+
     fun refreshSystemStatus(autoStartIfReady: Boolean = false) {
         val hasFineLocation = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
 
-        val hasBluetooth = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val hasCoarseLocation = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val hasBtScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.checkSelfPermission(
                 appContext,
                 Manifest.permission.BLUETOOTH_SCAN
-            ) == PackageManager.PERMISSION_GRANTED &&
-                ContextCompat.checkSelfPermission(
-                    appContext,
-                    Manifest.permission.BLUETOOTH_CONNECT
-                ) == PackageManager.PERMISSION_GRANTED
+            ) == PackageManager.PERMISSION_GRANTED
         } else {
-            hasFineLocation
+            hasFineLocation || hasCoarseLocation
+        }
+
+        val hasBtConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
         }
 
         val hasNearbyWifi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -264,11 +380,15 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
 
         val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
         val isLocationOn = locationManager != null && LocationManagerCompat.isLocationEnabled(locationManager)
+
+        val btAdapter = getBluetoothAdapter()
+        val isBtSupported = btAdapter != null
         val isBtOn = try {
-            bluetoothAdapter?.isEnabled == true
+            btAdapter?.isEnabled == true
         } catch (_: SecurityException) {
             false
         }
+
         val isWifiOn = try {
             wifiManager?.isWifiEnabled == true
         } catch (_: SecurityException) {
@@ -277,29 +397,57 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
 
         val status = PermissionStatusState(
             hasLocationPermission = hasFineLocation,
-            hasBluetoothPermission = hasBluetooth,
+            hasCoarseLocationPermission = hasCoarseLocation,
+            hasBluetoothScanPermission = hasBtScan,
+            hasBluetoothConnectPermission = hasBtConnect,
             hasNearbyWifiPermission = hasNearbyWifi,
             isLocationServiceEnabled = isLocationOn,
+            isBluetoothSupported = isBtSupported,
             isBluetoothEnabled = isBtOn,
             isWifiEnabled = isWifiOn
         )
 
+        val bleMsg = when {
+            !isBtSupported -> "Perangkat tidak memiliki adaptor Bluetooth"
+            !status.hasBluetoothPermission -> "Izin Bluetooth Scan / Connect belum diberikan"
+            !isBtOn -> "Bluetooth mati — aktifkan Bluetooth untuk memindai BLE"
+            isBleScanning -> "Pemindaian BLE aktif (${blePacketCounter} paket)"
+            else -> "Bluetooth siap dipindai"
+        }
+
         _uiState.update { state ->
             state.copy(
                 permissionState = status,
+                bleStatusMessage = bleMsg,
                 showPermissionDialog = if (status.isReadyForFullScan) false else state.showPermissionDialog
             )
         }
 
-        if (autoStartIfReady && status.isReadyForFullScan && !_uiState.value.isScanning) {
+        if (autoStartIfReady && status.canScanAny && !_uiState.value.isScanning) {
             startScanning()
         }
     }
 
     fun onPermissionsResult() {
         refreshSystemStatus(autoStartIfReady = true)
-        if (!_uiState.value.permissionState.isReadyForFullScan) {
+        val status = _uiState.value.permissionState
+        if (!status.canScanAny) {
             _uiState.update { it.copy(showPermissionDialog = true) }
+        } else if (_uiState.value.isScanning) {
+            if (status.canScanBle && !isBleScanning) startBleScan()
+            if (status.canScanWifi && wifiLoopJob?.isActive != true) startWifiScanning()
+        }
+    }
+
+    fun onBluetoothEnableResult() {
+        refreshSystemStatus(autoStartIfReady = false)
+        val status = _uiState.value.permissionState
+        if (status.canScanBle) {
+            if (!_uiState.value.isScanning) {
+                startScanning()
+            } else if (!isBleScanning) {
+                startBleScan()
+            }
         }
     }
 
@@ -318,7 +466,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         } else {
             refreshSystemStatus()
             val status = _uiState.value.permissionState
-            if (!status.isReadyForFullScan) {
+            if (!status.canScanAny) {
                 _uiState.update { it.copy(showPermissionDialog = true) }
                 return
             }
@@ -329,14 +477,19 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     fun startScanning() {
         refreshSystemStatus()
         val status = _uiState.value.permissionState
-        if (!status.isReadyForFullScan) {
+        if (!status.canScanAny) {
             _uiState.update { it.copy(showPermissionDialog = true, isScanning = false) }
             return
         }
 
         _uiState.update { it.copy(isScanning = true) }
-        startBleScan()
-        startWifiScanning()
+        if (status.canScanBle) {
+            startBleScan()
+        }
+        if (status.canScanWifi) {
+            startWifiScanning()
+        }
+        startRealtimePublishLoop()
     }
 
     fun stopScanning() {
@@ -390,6 +543,13 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         publishDeviceList()
     }
 
+    fun updateRefreshRateHz(hz: Int) {
+        val clamped = hz.coerceIn(1, 20)
+        _uiState.update { it.copy(refreshRateHz = clamped) }
+        startRealtimePublishLoop()
+        publishDeviceList()
+    }
+
     fun selectFilter(filter: SignalFilter) {
         _uiState.update { it.copy(selectedFilter = filter) }
     }
@@ -410,6 +570,22 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
             }
         }
         publishDeviceList()
+    }
+
+    private fun registerRadioStateReceiver() {
+        if (isRadioStateReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            addAction(LocationManager.PROVIDERS_CHANGED_ACTION)
+        }
+        ContextCompat.registerReceiver(
+            appContext,
+            radioStateReceiver,
+            filter,
+            ContextCompat.RECEIVER_EXPORTED
+        )
+        isRadioStateReceiverRegistered = true
     }
 
     private fun registerSensors() {
@@ -446,7 +622,6 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                         val dPitch = Math.toDegrees(event.values[0].toDouble()).toFloat() * dt * sensitivity
                         val dRoll = Math.toDegrees(event.values[1].toDouble()).toFloat() * dt * sensitivity
 
-                        // Complementary damping agar orientasi 3D tetap stabil dan tidak drift
                         gyroPitchDeg = ((gyroPitchDeg + dPitch) * 0.992f + 24f * 0.008f).coerceIn(8f, 52f)
                         gyroRollDeg = ((gyroRollDeg + dRoll) * 0.985f).coerceIn(-25f, 25f)
 
@@ -489,7 +664,6 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         val delta = ((rawAzimuth - smoothedAzimuth + 540f) % 360f) - 180f
         smoothedAzimuth = (smoothedAzimuth + delta * 0.14f + 360f) % 360f
 
-        // Jika HP tidak punya gyroscope, ambil estimasi kemiringan ringan dari pitch/roll akselerometer
         val accelPitch = if (gyroscopeSensor == null) {
             val rawPitch = Math.toDegrees(orientationAngles[1].toDouble()).toFloat()
             (-rawPitch).coerceIn(10f, 45f)
@@ -509,25 +683,46 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     @SuppressLint("MissingPermission")
     private fun startBleScan() {
         val status = _uiState.value.permissionState
-        if (!status.hasBluetoothPermission) return
-        val adapter = bluetoothAdapter ?: return
-        if (!adapter.isEnabled) return
+        if (!status.hasBluetoothPermission) {
+            _uiState.update { it.copy(bleStatusMessage = "Izin Bluetooth Scan / Connect belum aktif") }
+            return
+        }
+        val adapter = getBluetoothAdapter()
+        if (adapter == null) {
+            _uiState.update { it.copy(bleStatusMessage = "Perangkat tidak mendukung Bluetooth") }
+            return
+        }
+        if (!adapter.isEnabled) {
+            _uiState.update { it.copy(bleStatusMessage = "Bluetooth mati — nyalakan Bluetooth terlebih dahulu") }
+            return
+        }
 
-        val scanner = adapter.bluetoothLeScanner ?: return
+        val scanner = adapter.bluetoothLeScanner
+        if (scanner == null) {
+            _uiState.update { it.copy(bleStatusMessage = "BLE Scanner belum siap (coba restart Bluetooth)") }
+            return
+        }
         bleScanner = scanner
         if (isBleScanning) return
 
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
+            .setReportDelay(0L)
             .build()
 
         try {
-            scanner.startScan(null, settings, bleScanCallback)
+            scanner.startScan(emptyList<ScanFilter>(), settings, bleScanCallback)
             isBleScanning = true
-        } catch (_: SecurityException) {
+            _uiState.update { it.copy(bleStatusMessage = "Pemindaian BLE aktif (menunggu perangkat...)") }
+        } catch (e: SecurityException) {
             isBleScanning = false
-        } catch (_: Exception) {
+            _uiState.update { it.copy(bleStatusMessage = "Izin Bluetooth ditolak sistem: ${e.message ?: "SecurityException"}") }
+        } catch (e: Exception) {
             isBleScanning = false
+            _uiState.update { it.copy(bleStatusMessage = "Gagal memulai BLE: ${e.localizedMessage ?: "Error"}") }
         }
     }
 
@@ -540,6 +735,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         } catch (_: Exception) {
         } finally {
             isBleScanning = false
+            _uiState.update { it.copy(bleStatusMessage = "Pemindaian BLE dijeda") }
         }
     }
 
@@ -547,11 +743,11 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     private fun processBleResult(result: ScanResult) {
         val mac = result.device?.address ?: return
         val rssi = result.rssi
-        if (rssi < -115 || rssi > 0) return
+        if (rssi < -120 || rssi > 0) return
 
         val deviceName = try {
             val recordName = result.scanRecord?.deviceName
-            val btName = if (_uiState.value.permissionState.hasBluetoothPermission) {
+            val btName = if (_uiState.value.permissionState.hasBluetoothConnectPermission) {
                 result.device?.name
             } else {
                 null
@@ -563,12 +759,38 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
             result.scanRecord?.deviceName?.takeIf { it.isNotBlank() } ?: "Perangkat BLE"
         }
 
+        val phyLabel = when (result.primaryPhy) {
+            BluetoothDevice.PHY_LE_1M -> "1M PHY"
+            BluetoothDevice.PHY_LE_2M -> "2M PHY"
+            BluetoothDevice.PHY_LE_CODED -> "Coded PHY"
+            else -> "BLE PHY"
+        }
+
+        val txHint = if (result.txPower != ScanResult.TX_POWER_NOT_PRESENT) {
+            " • Tx ${result.txPower} dBm"
+        } else {
+            ""
+        }
+
+        blePacketCounter++
+        val now = System.currentTimeMillis()
+        _uiState.update {
+            it.copy(
+                blePacketCount = blePacketCounter,
+                lastBleUpdateMillis = now,
+                bleStatusMessage = "Pemindaian BLE aktif ($blePacketCounter paket)"
+            )
+        }
+
         recordSignalSample(
             id = "BLE_$mac",
             name = deviceName,
             macAddress = mac,
             type = SignalType.BLUETOOTH,
-            bandLabel = "BLE",
+            bandLabel = "BLE 2.4 GHz • Adv Ch 37–39",
+            channelNumber = null,
+            frequencyMhz = 2402,
+            channelWidthLabel = "$phyLabel$txHint",
             rssi = rssi
         )
     }
@@ -596,7 +818,7 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                 } catch (_: SecurityException) {
                 } catch (_: Exception) {
                 }
-                delay(12_000L)
+                delay(10_000L)
             }
         }
     }
@@ -641,11 +863,19 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                 scan.SSID?.takeIf { it.isNotBlank() } ?: "SSID Tersembunyi"
             }
 
-            val band = when (scan.frequency) {
+            val freq = scan.frequency
+            val channel = wifiFrequencyToChannel(freq)
+            val widthLabel = wifiChannelWidthLabel(scan)
+            val bandShort = when (freq) {
                 in 2400..2500 -> "2.4 GHz"
                 in 4900..5900 -> "5 GHz"
                 in 5925..7125 -> "6 GHz"
-                else -> "${scan.frequency} MHz"
+                else -> "$freq MHz"
+            }
+            val bandWithChannel = if (channel != null) {
+                "$bandShort • Ch $channel"
+            } else {
+                bandShort
             }
 
             recordSignalSample(
@@ -653,12 +883,42 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                 name = ssid,
                 macAddress = bssid,
                 type = SignalType.WIFI,
-                bandLabel = band,
+                bandLabel = bandWithChannel,
+                channelNumber = channel,
+                frequencyMhz = freq,
+                channelWidthLabel = widthLabel,
                 rssi = scan.level
             )
         }
 
         _uiState.update { it.copy(lastWifiUpdateMillis = now) }
+    }
+
+    private fun wifiFrequencyToChannel(freqMhz: Int): Int? {
+        return when {
+            freqMhz == 2484 -> 14
+            freqMhz in 2412..2472 -> (freqMhz - 2407) / 5
+            freqMhz in 5160..5885 -> (freqMhz - 5000) / 5
+            freqMhz == 5935 -> 2
+            freqMhz in 5955..7115 -> (freqMhz - 5950) / 5
+            else -> null
+        }
+    }
+
+    private fun wifiChannelWidthLabel(scan: WifiScanResult): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            scan.channelWidth == WifiScanResult.CHANNEL_WIDTH_320MHZ
+        ) {
+            return "320 MHz"
+        }
+        return when (scan.channelWidth) {
+            WifiScanResult.CHANNEL_WIDTH_20MHZ -> "20 MHz"
+            WifiScanResult.CHANNEL_WIDTH_40MHZ -> "40 MHz"
+            WifiScanResult.CHANNEL_WIDTH_80MHZ -> "80 MHz"
+            WifiScanResult.CHANNEL_WIDTH_160MHZ -> "160 MHz"
+            WifiScanResult.CHANNEL_WIDTH_80MHZ_PLUS_MHZ -> "80+80 MHz"
+            else -> "20 MHz"
+        }
     }
 
     private fun recordSignalSample(
@@ -667,14 +927,19 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
         macAddress: String,
         type: SignalType,
         bandLabel: String,
+        channelNumber: Int?,
+        frequencyMhz: Int?,
+        channelWidthLabel: String,
         rssi: Int
     ) {
         val now = System.currentTimeMillis()
         val vendorInfo = OuiLookup.lookup(macAddress)
+        var isNewDevice = false
 
         synchronized(deviceMap) {
             val existing = deviceMap[id]
             if (existing == null) {
+                isNewDevice = true
                 val deterministicBearing = ((id.hashCode() and 0x7FFFFFFF) % 360).toFloat()
                 val queue = ArrayDeque<Int>(20)
                 queue.addLast(rssi)
@@ -686,6 +951,9 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                     vendor = vendorInfo.vendorName,
                     isRandomizedMac = vendorInfo.isRandomizedMac,
                     bandLabel = bandLabel,
+                    channelNumber = channelNumber,
+                    frequencyMhz = frequencyMhz,
+                    channelWidthLabel = channelWidthLabel,
                     rssiHistory = queue,
                     peakRssi = rssi,
                     bearingDegrees = deterministicBearing,
@@ -705,13 +973,31 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                 deviceMap[id] = existing.copy(
                     name = updatedName,
                     bandLabel = bandLabel,
+                    channelNumber = channelNumber,
+                    frequencyMhz = frequencyMhz,
+                    channelWidthLabel = channelWidthLabel,
                     peakRssi = updatedPeak,
                     lastSeenMillis = now
                 )
             }
         }
 
-        publishDeviceList()
+        if (isNewDevice) {
+            publishDeviceList()
+        }
+    }
+
+    private fun startRealtimePublishLoop() {
+        realtimePublishJob?.cancel()
+        realtimePublishJob = viewModelScope.launch {
+            while (isActive) {
+                val intervalMs = _uiState.value.refreshIntervalMs
+                delay(intervalMs)
+                if (_uiState.value.isScanning || deviceMap.isNotEmpty()) {
+                    publishDeviceList()
+                }
+            }
+        }
     }
 
     private fun startCleanupLoop() {
@@ -773,6 +1059,9 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
                     vendor = record.vendor,
                     isRandomizedMac = record.isRandomizedMac,
                     bandLabel = record.bandLabel,
+                    channelNumber = record.channelNumber,
+                    frequencyMhz = record.frequencyMhz,
+                    channelWidthLabel = record.channelWidthLabel,
                     currentRssi = currentRssi,
                     smoothedRssi = avgRssi,
                     peakRssi = record.peakRssi,
@@ -786,7 +1075,37 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
             }
         }.sortedBy { it.estimatedDistanceMeters }
 
-        _uiState.update { it.copy(devices = mappedDevices) }
+        val wifiChannels = mappedDevices
+            .filter { it.type == SignalType.WIFI && it.channelNumber != null && it.frequencyMhz != null }
+            .groupBy { it.frequencyMhz!! }
+            .map { (freq, list) ->
+                val band = when (freq) {
+                    in 2400..2500 -> "2.4 GHz"
+                    in 4900..5900 -> "5 GHz"
+                    in 5925..7125 -> "6 GHz"
+                    else -> "$freq MHz"
+                }
+                val ch = list.first().channelNumber ?: 0
+                val width = list.first().channelWidthLabel
+                ChannelUsageInfo(
+                    band = band,
+                    channelNumber = ch,
+                    frequencyMhz = freq,
+                    widthLabel = width,
+                    deviceCount = list.size,
+                    strongestRssi = list.maxOf { it.currentRssi },
+                    deviceNames = list.map { it.name }.distinct().take(4)
+                )
+            }
+            .sortedWith(compareBy<ChannelUsageInfo> { it.frequencyMhz }.thenByDescending { it.deviceCount })
+
+        _uiState.update {
+            it.copy(
+                devices = mappedDevices,
+                wifiChannelSummaries = wifiChannels,
+                lastPublishMillis = System.currentTimeMillis()
+            )
+        }
     }
 
     private fun computeTrend(samples: List<Int>): SignalTrend {
@@ -805,7 +1124,16 @@ class RadarViewModel(application: Application) : AndroidViewModel(application), 
     override fun onCleared() {
         super.onCleared()
         stopScanning()
+        realtimePublishJob?.cancel()
         cleanupLoopJob?.cancel()
         sensorManager.unregisterListener(this)
+        if (isRadioStateReceiverRegistered) {
+            try {
+                appContext.unregisterReceiver(radioStateReceiver)
+            } catch (_: IllegalArgumentException) {
+            } finally {
+                isRadioStateReceiverRegistered = false
+            }
+        }
     }
 }
